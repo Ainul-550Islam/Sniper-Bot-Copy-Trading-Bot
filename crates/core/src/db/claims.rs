@@ -616,6 +616,7 @@ impl PostgresRiskOracle {
     /// cases instead of hiding a loss or double-counting prior-day exits.
     async fn daily_pnl_projection_complete(
         &self,
+        conn: &mut sqlx::PgConnection,
         organization: Option<OrganizationId>,
         source: Option<&str>,
     ) -> Option<bool> {
@@ -644,7 +645,7 @@ impl PostgresRiskOracle {
                 )
                 .bind(organization.map(|org| org.0))
                 .bind(source)
-                .fetch_one(self.db.pool()),
+                .fetch_one(&mut *conn),
             )
             .await
             .ok()?;
@@ -662,6 +663,7 @@ impl PostgresRiskOracle {
     /// day after, for a row the sum never looked at (gap #6).
     async fn polymarket_pnl_projection_complete(
         &self,
+        conn: &mut sqlx::PgConnection,
         organization: Option<OrganizationId>,
     ) -> Option<bool> {
         let row = self
@@ -684,20 +686,45 @@ impl PostgresRiskOracle {
                      ) AS complete",
                 )
                 .bind(organization.map(|org| org.0))
-                .fetch_one(self.db.pool()),
+                .fetch_one(&mut *conn),
             )
             .await
             .ok()?;
         row.try_get("complete").ok()
     }
 
+    /// Read today's realized PnL from ONE snapshot (gap #44).
+    ///
+    /// The completeness guards and the sum are one decision, not three: if
+    /// they ran on separate pool connections, a writer could commit an
+    /// UNPROJECTED row between "the book is complete" and "here is the
+    /// number", and the gate would trade on a figure it had just certified
+    /// as complete while the book was already not. `REPEATABLE READ` pins
+    /// every statement in this transaction to the snapshot taken at its
+    /// first read, so completeness and sum describe the same instant.
+    ///
+    /// `READ ONLY` keeps the pin cheap and makes it impossible for a risk
+    /// read to write. Any failure to open or pin the snapshot is
+    /// `Unavailable` — never a number read without the guarantee.
     async fn realized_pnl_read(
         &self,
         organization: Option<OrganizationId>,
         source: Option<&str>,
     ) -> RealizedPnlRead {
+        let mut tx = match self.db.pool().begin().await {
+            Ok(tx) => tx,
+            Err(_) => return RealizedPnlRead::Unavailable,
+        };
+        if sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .execute(&mut *tx)
+            .await
+            .is_err()
+        {
+            return RealizedPnlRead::Unavailable;
+        }
+
         match self
-            .daily_pnl_projection_complete(organization, source)
+            .daily_pnl_projection_complete(&mut tx, organization, source)
             .await
         {
             Some(true) => {}
@@ -706,7 +733,10 @@ impl PostgresRiskOracle {
         }
 
         if source.is_none() || source == Some("polymarket") {
-            match self.polymarket_pnl_projection_complete(organization).await {
+            match self
+                .polymarket_pnl_projection_complete(&mut tx, organization)
+                .await
+            {
                 Some(true) => {}
                 Some(false) => return RealizedPnlRead::Incomplete,
                 None => return RealizedPnlRead::Unavailable,
@@ -730,7 +760,7 @@ impl PostgresRiskOracle {
                 )
                 .bind(organization.map(|org| org.0))
                 .bind(source)
-                .fetch_one(self.db.pool()),
+                .fetch_one(&mut *tx),
             )
             .await
         {

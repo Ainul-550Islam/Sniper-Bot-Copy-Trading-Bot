@@ -234,6 +234,19 @@ impl CopyFeed {
             .filter(|w| !w.is_empty())
             .collect();
 
+        // Part A §C — the tenant watch list (0084) adds its ENABLED tracked
+        // wallets to the configured list when the tracker is on. A missing
+        // registry or a storage failure degrades to the configured list with
+        // a warning; it never invents tracked wallets and never kills the feed.
+        let wallets = if cfg.copy.wallet_tracker.enabled {
+            let tracked = crate::wallet_tracker::load_tracked(&state)
+                .await
+                .unwrap_or_default();
+            crate::wallet_tracker::merge_watchlist(&wallets, &tracked, true)
+        } else {
+            wallets
+        };
+
         let (tx, rx) = mpsc::channel(OUT_BUFFER);
         let gap_count = Arc::new(AtomicU64::new(0));
 
@@ -535,6 +548,20 @@ async fn run_poll(
                         )
                         .await;
                 }
+                // Part A §C — mirror the processed position into the tenant
+                // watch list's durable replay cursor (0084). Forward-only:
+                // a stale observation is refused by the store, and a
+                // configured-only wallet without a row is a silent no-op.
+                let tracker_cfg = state.config_snapshot().await.copy.wallet_tracker;
+                crate::wallet_tracker::persist_cursor(
+                    &state,
+                    &tracker_cfg,
+                    wstr,
+                    &newest.signature.to_string(),
+                    newest.slot,
+                    newest.block_time,
+                )
+                .await;
             }
         }
     }
@@ -665,6 +692,61 @@ async fn backfill_after_gap(
             .unwrap_or_else(|_| chrono::Duration::seconds(60)))
     .timestamp();
     let mut recovered = 0usize;
+
+    // Part A §C — drain the DURABLE retry queue (0087) first: signatures a
+    // previous backfill pass failed to process are re-attempted here with
+    // backoff, instead of being lost after one shot. A claim already bumped
+    // the attempt count and pushed the next retry forward, so a failure now
+    // simply leaves the item parked for the next pass.
+    if let Some(queue) = state.feed_retry() {
+        match queue.claim_due("copy_geyser", 100, 8).await {
+            Ok(items) => {
+                for item in items {
+                    let Some((_, wkey)) = tracked.iter().find(|(w, _)| *w == item.scope) else {
+                        // No longer tracked: nothing to mirror. Drop it.
+                        let _ = queue
+                            .complete("copy_geyser", &item.scope, &item.signature)
+                            .await;
+                        continue;
+                    };
+                    let Ok(signature) = item.signature.parse::<Signature>() else {
+                        let _ = queue
+                            .complete("copy_geyser", &item.scope, &item.signature)
+                            .await;
+                        continue;
+                    };
+                    let info = SignatureInfo {
+                        signature,
+                        slot: item.slot,
+                        err: None,
+                        block_time: item.block_time,
+                        memo: None,
+                    };
+                    match emit_signature(rpc, state, out, wkey, &info).await {
+                        Emit::Emitted => {
+                            recovered += 1;
+                            let _ = queue
+                                .complete("copy_geyser", &item.scope, &item.signature)
+                                .await;
+                        }
+                        Emit::Skipped => {
+                            let _ = queue
+                                .complete("copy_geyser", &item.scope, &item.signature)
+                                .await;
+                        }
+                        Emit::Retry => {
+                            warn!(wallet = %item.scope, sig = %item.signature, attempts = item.attempts, "copy geyser retry still failing; parked for next backoff");
+                        }
+                        Emit::ConsumerGone => return false,
+                    }
+                }
+            }
+            Err(e) => {
+                warn!(error = %e, "copy geyser: retry queue claim failed; continuing with fresh signatures");
+            }
+        }
+    }
+
     for (wstr, wkey) in tracked {
         let sigs = match rpc.signatures_for_address(wkey, sig_limit, None).await {
             Ok(s) => s,
@@ -681,7 +763,25 @@ async fn backfill_after_gap(
                 Emit::Emitted => recovered += 1,
                 Emit::Skipped => {}
                 Emit::Retry => {
-                    warn!(wallet = %wstr, sig = %info.signature, "copy geyser backfill could not process signature; no durable retry queued")
+                    // Part A §C — park the failure durably (0087) so the next
+                    // backfill pass retries it with backoff. Without a queue
+                    // attached the failure is still logged, never silent.
+                    if let Some(queue) = state.feed_retry() {
+                        if let Err(e) = queue
+                            .enqueue(
+                                "copy_geyser",
+                                wstr,
+                                &info.signature.to_string(),
+                                info.slot,
+                                info.block_time,
+                                "backfill emit failed",
+                            )
+                            .await
+                        {
+                            warn!(wallet = %wstr, sig = %info.signature, error = %e, "copy geyser backfill: retry enqueue failed");
+                        }
+                    }
+                    warn!(wallet = %wstr, sig = %info.signature, "copy geyser backfill could not process signature; durable retry parked")
                 }
                 Emit::ConsumerGone => return false,
             }

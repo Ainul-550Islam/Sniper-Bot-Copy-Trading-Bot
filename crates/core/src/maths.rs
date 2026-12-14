@@ -61,6 +61,17 @@ pub fn to_raw_amount(amount: f64, decimals: u8) -> u64 {
     v.round() as u64
 }
 
+/// Raw integer amount of exactly ONE whole token of a mint with `decimals`.
+///
+/// This is the reference size for a "price of one token" quote. Hardcoding
+/// `1_000_000` silently assumes every mint is 6-decimal: for a 9-decimal mint
+/// that is 0.001 of a token, so the quote comes back 1000x too small and the
+/// sweeper reads a healthy position as a 99.9% loss. `u64` saturates rather
+/// than wrapping, so an absurd decimals value cannot produce a tiny reference.
+pub fn one_whole_token_raw(decimals: u8) -> u64 {
+    10u64.saturating_pow(u32::from(decimals))
+}
+
 pub fn from_raw_amount(raw: u64, decimals: u8) -> f64 {
     let scale = 10f64.powi(decimals as i32);
     raw as f64 / scale
@@ -410,6 +421,27 @@ pub fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The reference size for a one-token price quote must follow the mint,
+    /// not a hardcoded 6-decimal assumption. A 9-decimal mint quoted at
+    /// 1_000_000 raw is 0.001 of a token: the mark comes back 1000x too small
+    /// and a healthy position reads as a 99.9% loss.
+    #[test]
+    fn one_whole_token_follows_the_mints_decimals() {
+        assert_eq!(one_whole_token_raw(0), 1);
+        assert_eq!(one_whole_token_raw(2), 100);
+        assert_eq!(one_whole_token_raw(6), 1_000_000);
+        assert_eq!(one_whole_token_raw(9), 1_000_000_000);
+        // Saturates instead of wrapping to a tiny (or zero) reference.
+        assert_eq!(one_whole_token_raw(19), 10u64.pow(19));
+        // 10^20 exceeds u64::MAX, so it saturates instead of wrapping.
+        assert_eq!(one_whole_token_raw(20), u64::MAX);
+        assert_eq!(one_whole_token_raw(u8::MAX), u64::MAX);
+        // Round trip: one whole token is exactly 1.0 in human units.
+        for d in [0u8, 2, 6, 9, 18] {
+            assert_eq!(from_raw_amount(one_whole_token_raw(d), d), 1.0, "{d}");
+        }
+    }
 
     #[test]
     fn lamport_conversion_round_trips() {

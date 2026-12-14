@@ -170,6 +170,8 @@ annotated reference of every section:
 | `COPY_WALLETS` | Comma-separated pubkeys appended to `[copy].wallets`. |
 | `POLYMARKET_PRIVATE_KEY` (or `POLYGON_PRIVATE_KEY`) | Polygon key for CLOB order signing. |
 | `TELEGRAM_BOT_TOKEN` | Token for Module 5 (the *name* of this var is `[telegram].bot_token_env`). |
+| `TELEGRAM_PANEL_ENABLED` | Enable the read-only token panel (`[telegram].panel_enabled`). |
+| `TELEGRAM_PANEL_MAX_AGE_SECS` | Max age of a persisted candle the panel may show; `0` = mint only, no cached figures. |
 | `API_KEY` | Shared secret for mutating REST routes (`[api].api_key_env`). |
 | `RUST_LOG` | Overrides `[observability].log_level` (full `EnvFilter` syntax, e.g. `info,solana_client=warn`). |
 | `LOG_LEVEL` / `LOG_FORMAT` | Base level / `text` \| `json` (see `[observability]`). |
@@ -627,7 +629,7 @@ sniper-suite/
 ├─ SECURITY.md                  vulnerability-reporting policy
 ├─ scripts/                     release-check.sh (scripted release validation)
 │                               + verify-delivery.sh (bundle integrity check)
-├─ docs/                        <!-- stat:docs_canonical -->167<!-- /stat --> current documents covering engineering,
+├─ docs/                        <!-- stat:docs_canonical -->181<!-- /stat --> current documents covering engineering,
 │                               SaaS, buyer handover, evidence, release and
 │                               operations (index: docs/DELIVERY-MANIFEST.md;
 │                               start: docs/BUYER-HANDOVER.md)

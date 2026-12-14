@@ -55,6 +55,15 @@ pub fn registry_for(
                     RegistryError::Transport(msg)
                 }
             }),
+        // Crypto is not a fiat PaymentGateway; it uses the dedicated crypto
+        // settlement domain (`bot_core::billing::crypto`). The fiat registry
+        // refuses it fail-closed.
+        bot_core::billing::provider::BillingProviderKind::Crypto => Err(
+            RegistryError::NotConfigured(
+                "crypto settlement uses the dedicated crypto adapter, not the fiat gateway registry"
+                    .into(),
+            ),
+        ),
     }
 }
 
@@ -97,6 +106,7 @@ mod tests {
 
     #[test]
     fn stripe_request_without_config_is_typed_error_not_manual_fallback() {
+        let _env = crate::test_env::PROCESS_ENV.blocking_lock();
         let prev = std::env::var("STRIPE_API_KEY").ok();
         std::env::remove_var("STRIPE_API_KEY");
         let err = registry_for(BillingProviderKind::Stripe);
@@ -112,6 +122,7 @@ mod tests {
 
     #[test]
     fn paddle_request_without_config_is_typed_error_not_manual_fallback() {
+        let _env = crate::test_env::PROCESS_ENV.blocking_lock();
         let prev = std::env::var("PADDLE_API_KEY").ok();
         std::env::remove_var("PADDLE_API_KEY");
         let err = registry_for(BillingProviderKind::Paddle);
@@ -130,6 +141,7 @@ mod tests {
 
     #[test]
     fn configured_providers_reflects_env() {
+        let _env = crate::test_env::PROCESS_ENV.blocking_lock();
         let prev_s = std::env::var("STRIPE_API_KEY").ok();
         let prev_p = std::env::var("PADDLE_API_KEY").ok();
         std::env::remove_var("STRIPE_API_KEY");

@@ -246,9 +246,6 @@ mod tests {
         // A syntactically valid but unreachable address: any network
         // operation fails closed instead of pretending.
         let (config, state) = {
-            let _lock = crate::custody::test_support::ENV_LOCK
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
             std::env::set_var("VAULT_ADDR", "http://127.0.0.1:1");
             std::env::set_var("VAULT_TOKEN", "hvs.provider.test");
             std::env::set_var("VAULT_TRANSIT_KEY", "k1");
@@ -260,6 +257,7 @@ mod tests {
 
     #[tokio::test]
     async fn provider_mismatch_is_refused_before_any_network_call() {
+        let _env = crate::test_env::PROCESS_ENV.lock().await;
         let provider = VaultCustodyProvider::new(config_pointing_nowhere());
         let mut record = vault_signer_record(Some("k1"), "");
         record.provider_type = ProviderType::Kms;
@@ -278,6 +276,7 @@ mod tests {
 
     #[tokio::test]
     async fn inactive_signer_is_refused_before_any_network_call() {
+        let _env = crate::test_env::PROCESS_ENV.lock().await;
         let provider = VaultCustodyProvider::new(config_pointing_nowhere());
         let mut record = vault_signer_record(Some("k1"), "");
         record.status = CustodyStatus::Revoked;
@@ -290,13 +289,11 @@ mod tests {
 
     #[tokio::test]
     async fn signer_without_key_reference_is_not_configured() {
+        let _env = crate::test_env::PROCESS_ENV.lock().await;
         // A config with NO deployment default key AND a signer record
         // with no provider_ref has no key to resolve — NotConfigured
         // before any network I/O.
         let provider = {
-            let _lock = crate::custody::test_support::ENV_LOCK
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
             std::env::set_var("VAULT_ADDR", "http://127.0.0.1:1");
             std::env::set_var("VAULT_TOKEN", "hvs.provider.test");
             std::env::remove_var("VAULT_TRANSIT_KEY");
@@ -318,6 +315,7 @@ mod tests {
 
     #[tokio::test]
     async fn resolution_against_unreachable_vault_fails_closed_without_fake_signer() {
+        let _env = crate::test_env::PROCESS_ENV.lock().await;
         let provider = VaultCustodyProvider::new(config_pointing_nowhere());
         let record = vault_signer_record(Some("transit/keys/sniper-mainnet"), "");
         let err = provider
@@ -330,6 +328,7 @@ mod tests {
 
     #[tokio::test]
     async fn health_check_against_unreachable_vault_fails_closed() {
+        let _env = crate::test_env::PROCESS_ENV.lock().await;
         let provider = VaultCustodyProvider::new(config_pointing_nowhere());
         let err = provider
             .health_check()
@@ -340,9 +339,7 @@ mod tests {
 
     #[test]
     fn key_resolution_prefers_signer_reference_over_default() {
-        let _lock = crate::custody::test_support::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _env = crate::test_env::PROCESS_ENV.blocking_lock();
         std::env::set_var("VAULT_ADDR", "https://vault.internal:8200");
         std::env::set_var("VAULT_TOKEN", "hvs.test");
         std::env::set_var("VAULT_TRANSIT_KEY", "deployment-default");

@@ -141,19 +141,27 @@ pub enum BillingProviderKind {
     Manual,
     Stripe,
     Paddle,
+    /// On-chain (crypto) settlement. Migration 0086 widened the DB provider
+    /// CHECK to include it. Crypto uses its OWN settlement domain
+    /// (`super::crypto`), not the fiat `PaymentGateway` — the fiat gateway
+    /// registry refuses it, and the fiat checkout path directs to the crypto
+    /// endpoint.
+    Crypto,
 }
 
 impl BillingProviderKind {
-    pub const ALL: [BillingProviderKind; 3] = [
+    pub const ALL: [BillingProviderKind; 4] = [
         BillingProviderKind::Manual,
         BillingProviderKind::Stripe,
         BillingProviderKind::Paddle,
+        BillingProviderKind::Crypto,
     ];
     pub fn as_str(&self) -> &'static str {
         match self {
             BillingProviderKind::Manual => "manual",
             BillingProviderKind::Stripe => "stripe",
             BillingProviderKind::Paddle => "paddle",
+            BillingProviderKind::Crypto => "crypto",
         }
     }
     pub fn parse(s: &str) -> Option<Self> {

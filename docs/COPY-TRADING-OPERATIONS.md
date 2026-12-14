@@ -191,7 +191,7 @@ pass publishes `copy.recon.<kind>` with the suggested action.
 
 | Finding | What happened | What the engine does | What you do |
 |---|---|---|---|
-| `leader_exited_we_hold` | the leader sold a mint you still hold (observed while paused, while `mirror_exits` was off, or while `buys_only`) | `Flag`; with `reconcile_auto_exit = true` **and** `mirror_exits = true` it sells through the normal exit path (`copy.recon.mirror_exit_done`) | decide: enable auto exit, sell manually, or hold under TP/SL |
+| `leader_exited_we_hold` | the leader sold a mint you still hold (observed while paused, while `mirror_exits` was off, or while `buys_only`) | `Flag`; with `reconcile_auto_exit = true` **and** `mirror_exits = true` it sells through the normal exit path (`copy.recon.mirror_exit_done`) — unless the entry is still live in the execution ledger (`ambiguous_entry`) or a previous sale is unresolved (`unresolved_exit`), which force `Flag` | decide: enable auto exit, sell manually, or hold under TP/SL |
 | `leader_removed_we_hold` | you unfollowed a leader while holding its mint | `Flag` | the sweeper keeps TP/SL; sell manually if desired |
 | `link_without_position` | the sweeper / an operator closed the position | closes the link (`closed` / `orphaned`) | nothing |
 | `quantity_mismatch` | a partial exit changed our quantity | refreshes the link | nothing |

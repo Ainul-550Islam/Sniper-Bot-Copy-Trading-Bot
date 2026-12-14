@@ -198,12 +198,44 @@ Findings:
 |---|---|
 | `missing_ledger_entry` | a module trade has no fill / settlement event matched by trade id, signature or Polymarket `fill=` note; or a `Filled` / `PartiallyFilled` OMS order whose trade exists but is itself unbooked |
 | `duplicate_ledger_entry` | one trade is behind two ledger events with different ids |
-| `position_mismatch` | an open module position (qty > dust) has no book position carrying its id |
-| `quantity_mismatch` | per `(module, venue, asset, mode)`: Σ module qty vs Σ book qty beyond tolerance |
+| `position_mismatch` | an open module position (qty > dust) has no book position carrying its id; or the module position and its book position are quoted in DIFFERENT assets (the two amounts are not comparable) |
+| `quantity_mismatch` | per `(module, venue, wallet, strategy, asset, quote, mode)`: Σ module qty vs Σ book qty beyond tolerance |
 | `fee_mismatch` | the matched trade and event disagree on the fee |
-| `pnl_mismatch` | flat on both sides but Σ module `realised()` vs Σ book `net_realized` beyond tolerance |
+| `pnl_mismatch` | flat on both sides but Σ module `realised()` vs Σ book `net_realized` beyond tolerance, compared inside one wallet / strategy / quote scope |
 | `orphan_accounting_event` | an event recorded in this process life names a trade and a position no module knows |
 | `unresolved_financial_event` | applied but not durably journaled (pending); or a `Filled` / `PartiallyFilled` OMS order that no ledger event references at all (a fill was reported but no money was booked) |
+| `offsetting_mismatch` | the scope total AGREES, but two module positions inside that one scope are wrong in opposite directions and cancel out. Each offending position gets its own finding (A028) |
+
+Offsetting errors (A028): scoping the comparison stopped one wallet hiding
+another, but a single scope can still hide TWO wrong positions. If position
+A is over-stated by 50 and position B under-stated by 50, Σ module qty equals
+Σ book qty and `quantity_mismatch` has nothing to say. Netting is not
+agreement, so when a scope's total agrees the engine replays the
+inventory-moving events per `position_id` — same kinds, same default side and
+the same sell clamp as `PositionBook::apply`, in journal order — and compares
+each position separately. Two or more candidates whose deltas cancel within
+tolerance are each reported as `offsetting_mismatch`, with the counterpart
+ids in the detail and a distinct finding identity per position. A one-sided
+error is left to `quantity_mismatch` (reporting it twice would double-count
+one fact), and deltas that do NOT cancel are left to the aggregate too.
+Nothing is repaired: the action is `reported`. Migration 0089 widened the
+`accounting_recon_findings.kind` CHECK so the finding can actually be
+journaled instead of living in one replica's RAM.
+
+Aggregate scope (Part A): the comparison key carries the wallet, the
+strategy and the quote asset, not just `(module, venue, asset, mode)`. The
+book is keyed by all seven, so the narrower key summed different wallets and
+different quote currencies into one number — a surplus in wallet A cancelled
+a deficit in wallet B, and realized PnL in SOL was compared against PnL in
+USDC. The module `Position` carries neither wallet nor strategy, so the two
+are taken from the book position the module position id joins to; a position
+the ledger has never seen keeps an unknown scope and is reported by
+`position_mismatch` instead of being compared against another wallet's
+numbers. Each scope's finding gets its own deterministic id
+(`accounting-finding-scope-v1` over the base id plus `wallet|strategy|quote`),
+so two scopes' discrepancies are journaled separately instead of one hiding
+the other. Findings about a single position / event / trade / order keep their
+existing ids.
 
 Order-layer rule (§5 "orders" input): an order is matched to the ledger by
 the correlation id the modules stamp on their fill events (the OMS order

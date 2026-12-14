@@ -51,13 +51,16 @@ pub mod not_found;
 pub mod orders;
 pub mod pagination;
 pub mod platform_fee;
+pub mod platform_revenue;
 pub mod polymarket;
 pub mod positions;
 pub mod query_scope;
 pub mod reporting;
 pub mod repository_error;
+pub mod telegram_settings;
 pub mod tenant_assert;
 pub mod transaction;
+pub mod wallet_tracker;
 pub mod worker_claim;
 pub mod write_scope;
 

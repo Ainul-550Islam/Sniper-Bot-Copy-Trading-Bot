@@ -33,6 +33,13 @@ use sniper_suite::custody::{
     CustodySignRequest,
 };
 
+/// Process-env serialization for THIS test binary (batch 15).
+///
+/// Each file under `tests/` is its own process, so a file-local lock is exactly
+/// the right scope: these tests set live/credential env vars that other tests
+/// in the same binary read. Held for the whole test body.
+static PROCESS_ENV: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn org() -> OrganizationId {
     OrganizationId::new()
 }
@@ -110,6 +117,7 @@ fn with_custody_env(provider: &str, live: Option<&str>, refs: &[(&str, &str)], f
 
 #[test]
 fn no_provider_configuration_fabricates_a_signature() {
+    let _env = PROCESS_ENV.blocking_lock();
     // Every selectable provider type, fully configured references,
     // healthy provider, active tenant, active signer, right capability:
     // the boundary must still refuse, because no live signing backend is
@@ -184,6 +192,7 @@ fn no_provider_configuration_fabricates_a_signature() {
 
 #[test]
 fn policy_guards_run_before_any_provider_interaction() {
+    let _env = PROCESS_ENV.blocking_lock();
     let outcomes: Vec<(String, String)> = Vec::new();
     let mut collected = outcomes;
     with_custody_env("local", None, &[], || {
@@ -221,6 +230,7 @@ fn policy_guards_run_before_any_provider_interaction() {
 
 #[test]
 fn cross_tenant_request_is_refused_and_audited_for_the_requester() {
+    let _env = PROCESS_ENV.blocking_lock();
     let owner = org();
     let attacker = org();
     let mut result = (String::new(), 0usize, 0usize, String::new());
@@ -257,6 +267,7 @@ fn cross_tenant_request_is_refused_and_audited_for_the_requester() {
 
 #[test]
 fn vault_bound_signer_never_falls_back_to_local() {
+    let _env = PROCESS_ENV.blocking_lock();
     let org_id = org();
     let mut code = String::new();
     let mut provider_used = Some(ProviderType::Local);
@@ -299,6 +310,7 @@ fn vault_bound_signer_never_falls_back_to_local() {
 
 #[test]
 fn health_and_sign_surfaces_agree() {
+    let _env = PROCESS_ENV.blocking_lock();
     let mut status = CustodyBoundaryStatus::Ready;
     let mut allows = true;
     let mut json_allows = true;
@@ -335,6 +347,7 @@ fn health_and_sign_surfaces_agree() {
 
 #[test]
 fn safe_json_never_contains_secret_values() {
+    let _env = PROCESS_ENV.blocking_lock();
     let org_id = org();
     let mut health_body = String::new();
     let mut refusal_body = String::new();

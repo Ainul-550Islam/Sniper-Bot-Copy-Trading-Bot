@@ -1142,3 +1142,106 @@ async fn pending_execution_cap_throttles_new_mirrors() {
     let out = w.process(&w.buy_in(m, 7)).await;
     assert_eq!(out.stage, CopyStage::Filled, "{:?}", out.rejection);
 }
+
+/// A rule-driven exit whose broadcast is unproven must be visible to
+/// RECONCILIATION after a restart. Reconciliation reads the copy journal for
+/// `UnresolvedExit`; the sweeper used to keep that outcome only in an
+/// in-process latch, so a restart left no finding naming the position and
+/// auto-exit stayed armed.
+///
+/// The no-second-sale assertion below is a regression check on the
+/// execution-ledger guard (which the server rehydrates at startup), NOT a
+/// claim about this journal row: it holds with or without it.
+#[tokio::test]
+async fn sweeper_ambiguous_exit_is_reconcilable_after_a_restart() {
+    use module_copy::reconcile::FindingKind;
+    use module_copy::recovery::CopyStore;
+
+    let mut w = CopyWorld::new(live_copy_config()).await;
+    let store = Arc::new(MemoryCopyStore::new());
+    w.attach_store(store.clone()).await;
+    w.node.set_send(SendBehaviour::Accept);
+    w.node.confirm.store(true, Ordering::SeqCst);
+    let buy = w.process(&w.buy(250)).await;
+    assert_eq!(buy.stage, CopyStage::Filled, "{:?}", buy.rejection);
+    let position_id = buy.position_id.clone().unwrap();
+    force_sweep_exit(&w).await;
+
+    // The exit broadcast goes out but its landing is never proven.
+    w.node.set_send(SendBehaviour::Drop);
+    w.node.confirm.store(false, Ordering::SeqCst);
+    let first_latch = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut first = test_sweeper(&w)
+        .await
+        .with_journal_guard(store.clone(), first_latch.clone());
+    first.sweep_once().await.unwrap();
+    assert!(
+        first_latch.load(Ordering::SeqCst),
+        "the ambiguous sweeper exit must latch this process"
+    );
+
+    // DURABLE evidence: a sell/AMBIGUOUS row naming the position, with no
+    // leader attached (a rule-driven exit is not leader activity).
+    let rows = store
+        .events_since(chrono::Utc::now() - chrono::Duration::hours(1), 1_000)
+        .await
+        .expect("journal readable");
+    let unresolved: Vec<_> = rows
+        .iter()
+        .filter(|e| {
+            e.side == "sell"
+                && e.stage == "AMBIGUOUS"
+                && e.position_id.as_deref() == Some(position_id.as_str())
+        })
+        .collect();
+    assert_eq!(
+        unresolved.len(),
+        1,
+        "the unresolved sweeper exit must be journaled durably"
+    );
+    assert!(
+        unresolved[0].leader.is_empty(),
+        "reconciliation matches leader activity on `leader`; this row must not impersonate a leader sale"
+    );
+    assert!(unresolved[0].intent_id.is_some());
+
+    // RESTART: a fresh bot shares only the durable store. Its latch is false,
+    // so only the journal can tell it the previous exit is unresolved.
+    let cfg = w.state.config_snapshot().await;
+    let (mut restarted_bot, _) = copy_bot(w.state.clone(), mock_rpc(&w.url)).await;
+    restarted_bot = restarted_bot.with_copy_store(store.clone());
+    let report = restarted_bot.reconcile_once(&cfg).await;
+    assert_eq!(
+        report.count(FindingKind::UnresolvedExit),
+        1,
+        "a restarted reconciler must name the unresolved sweeper exit: {:?}",
+        report.findings
+    );
+    let named = report
+        .findings
+        .iter()
+        .find(|f| f.kind == FindingKind::UnresolvedExit)
+        .expect("finding present");
+    assert_eq!(named.position_id.as_deref(), Some(position_id.as_str()));
+
+    // Belt and braces: the chain is healthy again, and the restarted sweeper
+    // still must not sell (execution-ledger guard).
+    w.node.set_send(SendBehaviour::Accept);
+    w.node.confirm.store(true, Ordering::SeqCst);
+    let sends = w.node.sends.load(Ordering::SeqCst);
+    let mut restarted = test_sweeper(&w).await.with_journal_guard(
+        store.clone(),
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    );
+    restarted.sweep_once().await.unwrap();
+    assert_eq!(
+        w.node.sends.load(Ordering::SeqCst),
+        sends,
+        "a restarted sweeper must not sell a position whose previous exit is unresolved"
+    );
+    assert!(w
+        .state
+        .find_open(BotModule::Copy, &w.mint.to_string())
+        .await
+        .is_some());
+}

@@ -46,6 +46,10 @@ use bot_core::risk::RiskEngine;
 use bot_core::state::Shared;
 use bot_core::{maths, BotError};
 use chrono::Utc;
+use module_telegram::port_views::{
+    CopyAction, CopySettings, FollowedLeader, OrderKind, OrderSummary, PositionPage,
+    PositionSummary, ReferralSummary, SnipeAction, SnipeSettings, WalletSummary,
+};
 use module_telegram::trade_port::{
     ExecutionReceipt, OrderRequest, OrgRiskLimits, PortError, PortMode, TradeAction,
     TradeCommandPort,
@@ -327,6 +331,18 @@ impl DeploymentTradePort {
         )
         .await
         .map_err(unavailable)?;
+        // Part A §B — freeze the intent-time rate before the swap is built
+        // and broadcast. Recognition for the Jupiter fee leg awaits a
+        // verified fee-proof helper; the snapshot is recorded either way.
+        bot_core::billing::revenue::freeze_sol_fee_policy(
+            &self.state,
+            &cfg.platform_fee,
+            &Self::intent_id(req.idempotency_key),
+            mode,
+            bot_core::billing::platform_fee::FeeSurface::TelegramSwap,
+            "telegram",
+        )
+        .await;
         match mode {
             ExecutionMode::Paper => {
                 let quote = jupiter.quote(&quote_req).await.map_err(unavailable)?;
@@ -1040,6 +1056,257 @@ impl TradeCommandPort for DeploymentTradePort {
     async fn place_sell(&self, req: &OrderRequest) -> Result<ExecutionReceipt, PortError> {
         self.execute(req, TradeAction::Sell).await
     }
+
+    // ---------------------------------------------------------------------
+    // Menu view overrides (Part A batch 20).
+    //
+    // The read views are served from the deployment's REAL state: the one
+    // configured trading wallet (public address + an RPC balance that is
+    // `None`, never `0`, when the node does not answer), the live open
+    // positions, the resting orders the OMS actually holds, and the live
+    // copy/snipe configuration. Money is integer lamports or backend-formatted
+    // display strings — no `f64` crosses into a view type.
+    //
+    // The capabilities this single-wallet, observe-only port genuinely does
+    // NOT have are refused with a SPECIFIC typed reason (not the generic
+    // trait default): wallet switching/creation need a custody registry,
+    // order cancellation and copy/snipe control mutate the DURABLE tenant
+    // config through the control plane, and the referral programme is not
+    // wired into the trade port. A refusal here never fabricates a success.
+    // ---------------------------------------------------------------------
+
+    async fn wallets(&self, organization_id: &str) -> Result<Vec<WalletSummary>, PortError> {
+        self.check_org(organization_id)?;
+        // One configured trading wallet. The balance is best-effort: an RPC
+        // failure is `None` (unknown), never a fabricated zero balance.
+        let balance_lamports = self.rpc.get_balance(&self.wallet.pubkey).await.ok();
+        Ok(vec![WalletSummary {
+            id: "deployment".into(),
+            label: "Deployment trading wallet".into(),
+            address: self.wallet.pubkey.to_string(),
+            active: true,
+            balance_lamports,
+        }])
+    }
+
+    async fn switch_wallet(
+        &self,
+        organization_id: &str,
+        _wallet_id: &str,
+    ) -> Result<WalletSummary, PortError> {
+        self.check_org(organization_id)?;
+        Err(PortError::Unavailable(
+            "this deployment trades from a single configured wallet; wallet switching \
+             requires a custody registry that is not attached to the trade port"
+                .into(),
+        ))
+    }
+
+    async fn create_wallet(
+        &self,
+        organization_id: &str,
+        _label: &str,
+    ) -> Result<WalletSummary, PortError> {
+        self.check_org(organization_id)?;
+        Err(PortError::Unavailable(
+            "wallet creation requires a custody registry that is not attached to the \
+             trade port; provision wallets through the custody control plane"
+                .into(),
+        ))
+    }
+
+    async fn positions(
+        &self,
+        organization_id: &str,
+        page: u32,
+        page_size: u32,
+    ) -> Result<PositionPage, PortError> {
+        self.check_org(organization_id)?;
+        let page_size = page_size.clamp(1, 100);
+        let all = self.state.open_positions().await;
+        let total = all.len() as u64;
+        let start = (page as usize).saturating_mul(page_size as usize);
+        let items: Vec<PositionSummary> = all
+            .iter()
+            .skip(start)
+            .take(page_size as usize)
+            .map(|p| PositionSummary {
+                mint: p.symbol.clone(),
+                quantity_display: format!("{:.6} {}", p.qty, p.symbol_display),
+                entry_display: format!("{:.9} {}", p.avg_entry, p.quote_symbol),
+                unrealized_display: format!("{:+.6} {}", p.unrealised(), p.quote_symbol),
+                opened_at_ms: Some(p.opened_at.timestamp_millis()),
+            })
+            .collect();
+        let has_more = (start as u64).saturating_add(items.len() as u64) < total;
+        Ok(PositionPage {
+            items,
+            page,
+            page_size,
+            total,
+            has_more,
+        })
+    }
+
+    async fn open_orders(&self, organization_id: &str) -> Result<Vec<OrderSummary>, PortError> {
+        self.check_org(organization_id)?;
+        let Some(oms) = self.state.orders() else {
+            return Err(PortError::Unavailable(
+                "no order manager is attached to this deployment; resting orders are \
+                 not observable from the trade port"
+                    .into(),
+            ));
+        };
+        let mut out = Vec::new();
+        for order in oms.list(200).await {
+            if order.status.is_terminal() {
+                continue;
+            }
+            // The view's side vocabulary is buy/sell only; an order whose
+            // side cannot be represented honestly is omitted, not guessed.
+            let side = match order.side.trim().to_ascii_lowercase().as_str() {
+                "buy" => TradeAction::Buy,
+                "sell" => TradeAction::Sell,
+                _ => continue,
+            };
+            // Kind is carried in order meta when the backend stamps it;
+            // absent that, a resting order is shown as a limit order.
+            let kind = match order.meta.get("kind").and_then(|v| v.as_str()) {
+                Some("dca") => OrderKind::Dca,
+                _ => OrderKind::Limit,
+            };
+            let amount_display = match order.price {
+                Some(price) => format!("{:.6} @ {:.9}", order.qty, price),
+                None => format!("{:.6}", order.qty),
+            };
+            out.push(OrderSummary {
+                id: order.id.clone(),
+                kind,
+                mint: order.symbol.clone(),
+                side,
+                amount_display,
+                status: order.status.as_str().to_string(),
+                created_at_ms: Some(order.created_at.timestamp_millis()),
+            });
+        }
+        Ok(out)
+    }
+
+    async fn cancel_order(
+        &self,
+        organization_id: &str,
+        _order_id: &str,
+    ) -> Result<OrderSummary, PortError> {
+        self.check_org(organization_id)?;
+        Err(PortError::Unavailable(
+            "order cancellation mutates durable order state through the control plane; \
+             the trade port observes orders but does not cancel them"
+                .into(),
+        ))
+    }
+
+    async fn copy_settings(&self, organization_id: &str) -> Result<CopySettings, PortError> {
+        self.check_org(organization_id)?;
+        let cfg = self.state.config_snapshot().await;
+        let copy = &cfg.copy;
+        let followed = copy
+            .wallets
+            .iter()
+            .map(|w| FollowedLeader {
+                address: w.address.clone(),
+                label: w.label.clone(),
+                size_bps: (w.fraction_of_their_size * 10_000.0)
+                    .round()
+                    .clamp(0.0, 10_000.0) as u16,
+            })
+            .collect();
+        Ok(CopySettings {
+            paused: !copy.enabled,
+            followed,
+            max_order_lamports: maths::sol_to_lamports(copy.max_sol_per_trade),
+            // The rolling 24h ceiling this console actually enforces on
+            // Telegram-initiated activity (0 = trading cannot attach).
+            daily_cap_lamports: cfg.telegram.trading_daily_cap_lamports,
+        })
+    }
+
+    async fn apply_copy_action(
+        &self,
+        organization_id: &str,
+        _action: &CopyAction,
+    ) -> Result<CopySettings, PortError> {
+        self.check_org(organization_id)?;
+        Err(PortError::Unavailable(
+            "copy control writes the versioned tenant configuration through the control \
+             plane; the trade port does not mutate config non-durably"
+                .into(),
+        ))
+    }
+
+    async fn snipe_settings(&self, organization_id: &str) -> Result<SnipeSettings, PortError> {
+        self.check_org(organization_id)?;
+        let cfg = self.state.config_snapshot().await;
+        let sniper = &cfg.sniper;
+        let mut filters = Vec::new();
+        if sniper.use_pumpportal {
+            filters.push("pumpportal".to_string());
+        }
+        if sniper.use_log_subscription {
+            filters.push("logs".to_string());
+        }
+        if sniper.use_transaction_subscribe {
+            filters.push("geyser".to_string());
+        }
+        if sniper.trade_pumpswap {
+            filters.push("pumpswap".to_string());
+        }
+        if sniper.trade_raydium {
+            filters.push("raydium".to_string());
+        }
+        if sniper.trade_raydium_cpmm {
+            filters.push("raydium-cpmm".to_string());
+        }
+        if sniper.trade_raydium_launchlab {
+            filters.push("launchlab".to_string());
+        }
+        if sniper.use_jupiter_fallback {
+            filters.push("jupiter".to_string());
+        }
+        let min_liquidity_display = if sniper.min_liquidity_sol > 0.0 {
+            Some(format!("{:.3} SOL", sniper.min_liquidity_sol))
+        } else {
+            None
+        };
+        Ok(SnipeSettings {
+            enabled: sniper.enabled,
+            max_order_lamports: maths::sol_to_lamports(sniper.buy_sol),
+            daily_cap_lamports: cfg.telegram.trading_daily_cap_lamports,
+            min_liquidity_display,
+            filters,
+        })
+    }
+
+    async fn apply_snipe_action(
+        &self,
+        organization_id: &str,
+        _action: &SnipeAction,
+    ) -> Result<SnipeSettings, PortError> {
+        self.check_org(organization_id)?;
+        Err(PortError::Unavailable(
+            "auto-snipe control writes the versioned tenant configuration through the \
+             control plane; the trade port does not mutate config non-durably"
+                .into(),
+        ))
+    }
+
+    async fn referral_summary(&self, organization_id: &str) -> Result<ReferralSummary, PortError> {
+        self.check_org(organization_id)?;
+        Err(PortError::Unavailable(
+            "the referral programme is not wired into the trade port; referral earnings \
+             and payouts are served by the billing control plane"
+                .into(),
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -1088,6 +1355,185 @@ mod tests {
             &app.raw,
         );
         (port, state)
+    }
+
+    /// A port whose RPC points at a closed loopback port, so a balance read
+    /// fails FAST (connection refused) and the view must report `None` —
+    /// never a fabricated zero, and never a slow mainnet timeout.
+    fn port_with_refused_rpc() -> DeploymentTradePort {
+        use bot_core::config::AppConfig;
+        use solana_sdk::signature::Keypair;
+        let mut app = AppConfig::from_defaults();
+        app.raw.network.rpc_url = "http://127.0.0.1:1".into();
+        app.raw.network.rpc_url_fallbacks = Vec::new();
+        app.raw.network.request_timeout_ms = 250;
+        app.raw.network.max_retries = 0;
+        let state = bot_core::state::AppState::new(app.clone());
+        let rpc = Rpc::new(&app.raw.network).expect("lazy RPC client");
+        let wallet = Arc::new(Wallet::from_keypair(Keypair::new()));
+        DeploymentTradePort::new(state, rpc, wallet, None, None, "org-1".into(), &app.raw)
+    }
+
+    fn open_position(id: &str, mint: &str) -> Position {
+        let mut p = Position::new(
+            id.into(),
+            TradeSource::Sniper,
+            Venue::PumpFun,
+            ExecutionMode::Paper,
+            mint.into(),
+            "TOKEN".into(),
+            "SOL".into(),
+        );
+        p.qty = 1_000.0;
+        p.avg_entry = 0.000_001;
+        p.last_mark = 0.000_002;
+        p
+    }
+
+    #[tokio::test]
+    async fn wallets_view_serves_the_public_address_and_unknown_balance_is_none() {
+        let port = port_with_refused_rpc();
+        let wallets = port.wallets("org-1").await.expect("wallets view");
+        assert_eq!(wallets.len(), 1);
+        let w = &wallets[0];
+        assert_eq!(w.address, port.wallet.pubkey.to_string());
+        assert!(w.active);
+        // The refused RPC means the balance is UNKNOWN, never a fabricated 0.
+        assert_eq!(w.balance_lamports, None);
+        // No key material can leak through the view type.
+        let rendered = format!("{w:?}");
+        assert!(!rendered.contains("secret") && !rendered.contains("private"));
+
+        // A foreign organization is refused before any RPC call.
+        let err = port.wallets("org-2").await.unwrap_err();
+        assert!(matches!(err, PortError::Unavailable(_)));
+    }
+
+    #[tokio::test]
+    async fn positions_view_paginates_real_open_positions() {
+        let (port, state) = test_port_with_state();
+        for i in 0..3 {
+            state
+                .upsert_position(open_position(
+                    &format!("p{i}"),
+                    &format!("Mint{i}1111111111111111111111111111111111111"),
+                ))
+                .await;
+        }
+        let page0 = port.positions("org-1", 0, 2).await.expect("page 0");
+        assert_eq!(page0.items.len(), 2);
+        assert_eq!(page0.total, 3);
+        assert_eq!(page0.page, 0);
+        assert_eq!(page0.page_size, 2);
+        assert!(page0.has_more);
+        assert!(!page0.items[0].mint.is_empty());
+        assert!(page0.items[0].unrealized_display.contains("SOL"));
+
+        let page1 = port.positions("org-1", 1, 2).await.expect("page 1");
+        assert_eq!(page1.items.len(), 1);
+        assert!(!page1.has_more);
+
+        // A zero page size is clamped, never a divide-by-zero or empty claim.
+        let clamped = port.positions("org-1", 0, 0).await.expect("clamped");
+        assert_eq!(clamped.page_size, 1);
+
+        assert!(port.positions("org-2", 0, 10).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn copy_and_snipe_settings_reflect_live_config() {
+        use bot_core::config::CopyWallet;
+        let (port, state) = test_port_with_state();
+        state
+            .update_config(|c| {
+                c.copy.enabled = false;
+                c.copy.max_sol_per_trade = 0.5;
+                c.copy.wallets = vec![CopyWallet {
+                    address: "Leader1111111111111111111111111111111111111".into(),
+                    label: Some("whale".into()),
+                    fraction_of_their_size: 0.05,
+                    ..Default::default()
+                }];
+                c.sniper.enabled = true;
+                c.sniper.buy_sol = 0.1;
+                c.sniper.min_liquidity_sol = 5.0;
+                c.sniper.use_pumpportal = true;
+                c.telegram.trading_daily_cap_lamports = 500_000_000;
+            })
+            .await;
+
+        let copy = port.copy_settings("org-1").await.expect("copy settings");
+        assert!(copy.paused, "copy.enabled=false ⇒ paused");
+        assert_eq!(copy.followed.len(), 1);
+        assert_eq!(copy.followed[0].size_bps, 500); // 0.05 × 10000
+        assert_eq!(copy.followed[0].label.as_deref(), Some("whale"));
+        assert_eq!(copy.max_order_lamports, 500_000_000);
+        assert_eq!(copy.daily_cap_lamports, 500_000_000);
+
+        let snipe = port.snipe_settings("org-1").await.expect("snipe settings");
+        assert!(snipe.enabled);
+        assert_eq!(snipe.max_order_lamports, 100_000_000);
+        assert_eq!(snipe.daily_cap_lamports, 500_000_000);
+        assert_eq!(snipe.min_liquidity_display.as_deref(), Some("5.000 SOL"));
+        assert!(snipe.filters.contains(&"pumpportal".to_string()));
+
+        assert!(port.copy_settings("org-2").await.is_err());
+        assert!(port.snipe_settings("org-2").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn open_orders_without_an_oms_is_honestly_unavailable() {
+        let (port, _state) = test_port_with_state();
+        // No OrderManager attached ⇒ the view refuses rather than inventing
+        // an empty order book that looks authoritative.
+        let err = port.open_orders("org-1").await.unwrap_err();
+        match err {
+            PortError::Unavailable(msg) => assert!(msg.contains("order manager"), "{msg}"),
+            other => panic!("expected Unavailable, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn unwired_capabilities_refuse_with_specific_reasons() {
+        let (port, _state) = test_port_with_state();
+        // Each refusal must name the REAL capability boundary, not the
+        // generic trait default ("not provided by this deployment").
+        let cases: Vec<PortError> = vec![
+            port.switch_wallet("org-1", "w").await.unwrap_err(),
+            port.create_wallet("org-1", "label").await.unwrap_err(),
+            port.cancel_order("org-1", "o").await.unwrap_err(),
+            port.apply_copy_action("org-1", &CopyAction::Pause)
+                .await
+                .unwrap_err(),
+            port.apply_snipe_action("org-1", &SnipeAction::Disable)
+                .await
+                .unwrap_err(),
+            port.referral_summary("org-1").await.unwrap_err(),
+        ];
+        for err in cases {
+            match err {
+                PortError::Unavailable(msg) => {
+                    assert!(
+                        !msg.contains("not provided by this deployment"),
+                        "refusal must be specific, not the generic default: {msg}"
+                    );
+                    assert!(!msg.is_empty());
+                }
+                other => panic!("expected Unavailable, got {other:?}"),
+            }
+        }
+        // A foreign organization is refused with the org-binding reason
+        // BEFORE the capability reason.
+        let err = port.referral_summary("org-2").await.unwrap_err();
+        match err {
+            PortError::Unavailable(msg) => {
+                assert!(
+                    msg.contains("bound to the deployment organization"),
+                    "{msg}"
+                )
+            }
+            other => panic!("expected org-binding refusal, got {other:?}"),
+        }
     }
 
     fn recorded_trade(req: &OrderRequest, with_fingerprint: bool) -> Trade {

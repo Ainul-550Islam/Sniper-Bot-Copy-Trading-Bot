@@ -38,7 +38,7 @@ use bot_core::models::{BotModule, ExecutionMode, TradeSource, Venue};
 use bot_core::oms::{ExecutionRecord, OrderDraft, OrderManager, OrderStatus};
 use bot_core::state::Shared;
 use tokio::sync::broadcast;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 pub struct PersistencePump {
     db: Arc<Database>,
@@ -696,15 +696,35 @@ impl ExecutionLedgerSink {
 
 #[async_trait::async_trait]
 impl ExecutionSink for ExecutionLedgerSink {
+    /// Best-effort entry point kept for callers that ignore durability.
     async fn on_transition(&self, record: &LifecycleRecord, transition: &ExecutionTransition) {
+        let _ = self.on_transition_checked(record, transition).await;
+    }
+
+    /// The checked path: a lifecycle row or event that could not be written is
+    /// reported to the ledger, which keeps the intent on its unpersisted list
+    /// and meters it. Returning `Ok` here (the previous behaviour) told the
+    /// ledger the durable trail was complete when it was not.
+    async fn on_transition_checked(
+        &self,
+        record: &LifecycleRecord,
+        transition: &ExecutionTransition,
+    ) -> bot_core::error::BotResult<()> {
+        let mut failure: Option<String> = None;
         if let Some(repo) = &self.repo {
             if let Err(e) = repo.upsert(record).await {
                 Self::meter_failure("upsert");
                 warn!(intent = %record.intent_id, error = %e, "execution lifecycle upsert failed");
+                failure = Some(format!("lifecycle upsert: {e}"));
             }
             if let Err(e) = repo.append_event(transition).await {
                 Self::meter_failure("event");
-                debug!(intent = %record.intent_id, error = %e, "execution event append failed");
+                warn!(intent = %record.intent_id, error = %e, "execution event append failed");
+                let msg = format!("lifecycle event: {e}");
+                failure = Some(match failure {
+                    Some(prev) => format!("{prev}; {msg}"),
+                    None => msg,
+                });
             }
         }
         if let Some(outcome) = Self::audit_outcome(transition.to, record) {
@@ -730,6 +750,10 @@ impl ExecutionSink for ExecutionLedgerSink {
                 )
                 .await;
         }
+        match failure {
+            Some(e) => Err(bot_core::error::BotError::db(e)),
+            None => Ok(()),
+        }
     }
 }
 
@@ -740,15 +764,58 @@ impl ExecutionSink for ExecutionLedgerSink {
 /// Rotate a journal when it grows past this size (per file).
 const ROTATE_AT_BYTES: u64 = 64 * 1024 * 1024;
 
+/// Append attempts before a record is parked in the dead-letter journal.
+const JOURNAL_APPEND_ATTEMPTS: u32 = 3;
+/// Backoff between attempts (milliseconds), one per retry.
+const JOURNAL_RETRY_BACKOFF_MS: [u64; 2] = [25, 100];
+
 /// The JSONL journal consumer: every event is appended to `events.jsonl`,
 /// fills to `trades.jsonl` and position changes to `positions.jsonl`.
 /// Appends and flushes per line but does not establish fsync or crash-safe
-/// durability; consumer lag or write failures can leave gaps. Oversized
-/// journals are rotated (archived with a timestamp suffix).
+/// durability. Oversized journals are rotated (archived with a timestamp
+/// suffix).
+///
+/// What a failure does now (it used to be a log line and nothing else):
+/// * a write is retried a bounded number of times;
+/// * a record that still cannot be written is parked in
+///   `journal-dead-letter.jsonl` with its payload, so it is replayable;
+/// * consumer lag is metered AND declared in the dead-letter journal as a
+///   `gap` entry carrying the number of skipped events — the journal's hole
+///   is visible instead of silent.
 pub struct JournalPump {
     store: bot_core::storage::Store,
     state: Shared,
     shutdown: Arc<Shutdown>,
+}
+
+/// Meter one journal write failure that survived its retries.
+fn meter_journal_failure(journal: &str) {
+    bot_core::obs::metrics::global()
+        .counter(
+            "bot_journal_dead_letter_total",
+            "Journal records parked in the dead-letter file after bounded retries.",
+            &[("journal", journal)],
+        )
+        .inc();
+}
+
+/// Meter (and expose) how many events the journal consumer has skipped.
+fn meter_journal_lag(skipped: u64) {
+    let metrics = bot_core::obs::metrics::global();
+    metrics
+        .counter(
+            "bot_journal_lag_skipped_total",
+            "Events the journal consumer skipped because it lagged the event bus.",
+            &[],
+        )
+        .inc_by(skipped);
+    metrics
+        .gauge(
+            "bot_journal_lag_skipped_last",
+            "Events skipped by the most recent journal-consumer lag.",
+            &[],
+        )
+        .set(i64::try_from(skipped).unwrap_or(i64::MAX));
 }
 
 impl JournalPump {
@@ -789,7 +856,9 @@ impl JournalPump {
                     match res {
                         Ok(ev) => self.write(&ev).await,
                         Err(broadcast::error::RecvError::Lagged(n)) => {
+                            meter_journal_lag(n);
                             warn!(skipped = n, "journal pump lagged — journal has a gap");
+                            self.declare_gap(n).await;
                         }
                         Err(broadcast::error::RecvError::Closed) => break,
                     }
@@ -798,25 +867,92 @@ impl JournalPump {
         }
     }
 
+    /// Declare a consumer-lag hole in the dead-letter journal. The skipped
+    /// events are gone from the bus; this records HOW MANY and WHEN so an
+    /// operator (or reconcile) can see the journal is incomplete. No rows are
+    /// invented to fill the hole.
+    async fn declare_gap(&self, skipped: u64) {
+        let entry = bot_core::storage::DeadLetter {
+            at: chrono::Utc::now(),
+            journal: "gap".into(),
+            reason: "consumer_lagged".into(),
+            attempts: 0,
+            error: None,
+            payload: serde_json::json!({ "skipped_events": skipped }),
+        };
+        if let Err(e) = self.store.append_dead_letter(&entry).await {
+            warn!(error = %e, skipped, "could not record the journal gap in the dead-letter file");
+        }
+    }
+
+    /// Append with a bounded retry, then park the record instead of losing it.
+    async fn append_durable<F, Fut, T>(&self, journal: &str, value: &T, mut write: F)
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = bot_core::error::BotResult<()>>,
+        T: serde::Serialize,
+    {
+        let mut last_error = String::new();
+        for attempt in 1..=JOURNAL_APPEND_ATTEMPTS {
+            match write().await {
+                Ok(()) => return,
+                Err(e) => {
+                    last_error = e.to_string();
+                    if attempt < JOURNAL_APPEND_ATTEMPTS {
+                        let backoff = JOURNAL_RETRY_BACKOFF_MS[usize::try_from(attempt - 1)
+                            .unwrap_or(JOURNAL_RETRY_BACKOFF_MS.len() - 1)
+                            .min(JOURNAL_RETRY_BACKOFF_MS.len() - 1)];
+                        warn!(
+                            journal,
+                            attempt, error = %last_error, "journal append failed — retrying"
+                        );
+                        tokio::time::sleep(Duration::from_millis(backoff)).await;
+                    }
+                }
+            }
+        }
+        // Retries exhausted: the record must survive somewhere.
+        meter_journal_failure(journal);
+        warn!(
+            journal,
+            attempts = JOURNAL_APPEND_ATTEMPTS,
+            error = %last_error,
+            "journal append failed after retries — parking in the dead-letter journal"
+        );
+        let payload = serde_json::to_value(value)
+            .unwrap_or_else(|e| serde_json::json!({ "serialization_error": e.to_string() }));
+        let entry = bot_core::storage::DeadLetter {
+            at: chrono::Utc::now(),
+            journal: journal.into(),
+            reason: "append_failed".into(),
+            attempts: JOURNAL_APPEND_ATTEMPTS,
+            error: Some(last_error),
+            payload,
+        };
+        if let Err(e) = self.store.append_dead_letter(&entry).await {
+            // Nothing else can be done in-process; this is the loudest signal.
+            error!(journal, error = %e, "DEAD-LETTER WRITE FAILED — record is lost");
+        }
+    }
+
     async fn write(&self, ev: &AppEvent) {
         // Append the typed journals first (money rows), then the event log.
         match ev {
             AppEvent::Fill { trade, .. } => {
-                if let Err(e) = self.store.append_trade(trade).await {
-                    warn!(error = %e, "trade journal append failed");
-                }
+                self.append_durable("trades", trade, || self.store.append_trade(trade))
+                    .await;
             }
             AppEvent::PositionUpdate { position, .. }
             | AppEvent::PositionClosed { position, .. } => {
-                if let Err(e) = self.store.append_position(position).await {
-                    warn!(error = %e, "position journal append failed");
-                }
+                self.append_durable("positions", position, || {
+                    self.store.append_position(position)
+                })
+                .await;
             }
             _ => {}
         }
-        if let Err(e) = self.store.append_event(ev).await {
-            debug!(error = %e, "event journal append failed");
-        }
+        self.append_durable("events", ev, || self.store.append_event(ev))
+            .await;
     }
 
     async fn rotate_if_needed(&self, kind: bot_core::storage::JournalKind) {
@@ -829,7 +965,16 @@ impl JournalPump {
             match self.store.rotate(kind).await {
                 Ok(Some(archive)) => info!(?kind, archive = %archive.display(), "journal rotated"),
                 Ok(None) => {}
-                Err(e) => warn!(error = %e, ?kind, "journal rotation failed"),
+                Err(e) => {
+                    bot_core::obs::metrics::global()
+                        .counter(
+                            "bot_journal_rotation_failures_total",
+                            "Journal rotations that failed (the live file keeps growing).",
+                            &[("journal", kind.as_str())],
+                        )
+                        .inc();
+                    warn!(error = %e, ?kind, "journal rotation failed");
+                }
             }
         }
     }
@@ -871,5 +1016,81 @@ mod tests {
         );
         assert_eq!(extract_oms_order_id(Some("oms=")), None);
         assert_eq!(extract_oms_order_id(None), None);
+    }
+}
+
+/// A journal write failure must leave a replayable artefact, and a consumer
+/// lag hole must be declared. Both used to be a log line and nothing else.
+#[cfg(test)]
+mod journal_durability_tests {
+    use super::*;
+    use bot_core::config::AppConfig;
+    use bot_core::state::AppState;
+    use bot_core::storage::Store;
+
+    async fn pump_with_unwritable_events() -> (JournalPump, Store, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("journal-dl-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        // A DIRECTORY where the events file should be: every append fails.
+        tokio::fs::create_dir_all(dir.join("events.jsonl"))
+            .await
+            .unwrap();
+        let store = Store::from_dir(&dir);
+        let pump = JournalPump {
+            store: store.clone(),
+            state: AppState::new(AppConfig::from_defaults()),
+            shutdown: Shutdown::new(),
+        };
+        (pump, store, dir)
+    }
+
+    fn info(message: &str) -> AppEvent {
+        AppEvent::Info {
+            ts: chrono::Utc::now(),
+            module: None,
+            message: message.into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_record_that_cannot_be_appended_is_parked_with_its_payload() {
+        let (pump, store, dir) = pump_with_unwritable_events().await;
+        pump.write(&info("must survive")).await;
+        let parked = store.load_dead_letters().await.unwrap();
+        assert_eq!(parked.len(), 1, "the record must be parked exactly once");
+        assert_eq!(parked[0].journal, "events");
+        assert_eq!(parked[0].reason, "append_failed");
+        assert_eq!(parked[0].attempts, JOURNAL_APPEND_ATTEMPTS);
+        assert!(parked[0].error.is_some());
+        assert_eq!(parked[0].payload["message"], "must survive");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn a_lag_hole_is_declared_without_inventing_rows() {
+        let (pump, store, dir) = pump_with_unwritable_events().await;
+        pump.declare_gap(9).await;
+        let parked = store.load_dead_letters().await.unwrap();
+        assert_eq!(parked.len(), 1);
+        assert_eq!(parked[0].journal, "gap");
+        assert_eq!(parked[0].reason, "consumer_lagged");
+        assert_eq!(parked[0].payload["skipped_events"], 9);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn a_writable_journal_parks_nothing() {
+        let dir = std::env::temp_dir().join(format!("journal-ok-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let store = Store::from_dir(&dir);
+        let pump = JournalPump {
+            store: store.clone(),
+            state: AppState::new(AppConfig::from_defaults()),
+            shutdown: Shutdown::new(),
+        };
+        pump.write(&info("happy path")).await;
+        assert!(store.load_dead_letters().await.unwrap().is_empty());
+        assert_eq!(store.load_events().await.unwrap().len(), 1);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 }

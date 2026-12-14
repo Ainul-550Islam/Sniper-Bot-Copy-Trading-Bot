@@ -341,9 +341,17 @@ unchanged.
 position, in order:
 
 1. **failed-entry cleanup** (`failed_entry_cleanup`): if the entry intent's
-   ledger state is failed / expired (`entry_fate` = `EntryFate::Failed`), the position
-   is closed as `Failed` without a sell; audit `sniper.exit.failed_entry_cleanup`;
-   metric action `failed_entry_cleanup`.
+   ledger record proves the entry never landed (`entry_fate` =
+   `EntryFate::Failed`), the position is closed as `Failed` without a sell;
+   audit `sniper.exit.failed_entry_cleanup`; metric action
+   `failed_entry_cleanup`. "Proves" means failed, expired, **or reconciled with
+   a failure class**: `Reconciled` is a verdict, not an outcome, so the record's
+   `failure` decides. The rule lives in one place —
+   `ExecutionRecord::provably_not_landed()` / `landed()` in
+   `crates/core/src/execution/mod.rs` — shared with copy recovery, copy
+   reconciliation and re-arming. A reconciliation that confirmed the entry
+   (no failure class) stays a managed holding. Witness:
+   `crates/module-sniper/tests/reconciled_failure_fate.rs`.
 2. **ambiguous hold**: while the entry record is still submitted / pending,
    no sell is attempted (action `held_ambiguous`). The kill switch overrides
    this and flattens.
@@ -351,7 +359,15 @@ position, in order:
    position is skipped until the backoff elapses (action `backoff_skip`).
 4. **mark to market** on the position's own venue: pump curve → PumpSwap →
    Raydium → Jupiter, driven by `position.venue` / `market_id`; a failed mark
-   is counted (`mark_failed`) and tracked per position.
+   is counted (`mark_failed`) and tracked per position. The Jupiter mark prices
+   **one whole token in the mint's own decimals**: `rpc.token_decimals` →
+   `bot_core::maths::one_whole_token_raw(d)`. The old fixed `MARK_REFERENCE_RAW`
+   of `1_000_000` assumed every mint had 6 decimals, which is true only for a
+   pump.fun bonding curve; for a 9-decimal mint it understated the mark by 1000×
+   (a healthy position reads as a 99.9% loss and stops out) and for a 2-decimal
+   mint overstated it by 10⁴×. An unreadable mint now fails the mark
+   (`decimals unreadable; cannot mark the position`) instead of guessing.
+   See `evidence/claim-gate/token-decimals-batch24-2026-11-26.md`.
 5. **decision**: `RiskEngine::check_exit` (take-profit incl. partial
    `take_profit_sell_fraction`, stop-loss, trailing stop, max hold, kill
    switch) plus the sniper **stale-position rule**

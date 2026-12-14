@@ -35,7 +35,6 @@ use tracing::{debug, error, info, warn};
 
 use bot_core::error::{BotError, BotResult};
 use bot_core::events::AppEvent;
-use bot_core::execution::ExecutionState;
 use bot_core::maths;
 use bot_core::models::{
     BotModule, ExecutionMode, Position, PositionSide, PositionStatus, Trade, TradeSource, Venue,
@@ -61,8 +60,6 @@ use crate::Sniper;
 const SWEEP_FAST: Duration = Duration::from_secs(2);
 /// How often when it is off (still manage risk, just less eagerly).
 const SWEEP_SLOW: Duration = Duration::from_secs(10);
-/// Reference size used to mark a graduated token via Jupiter (1 whole token).
-const MARK_REFERENCE_RAW: u64 = 1_000_000;
 
 /// Per-position bookkeeping the sweeper keeps between passes. Process-local
 /// on purpose: it only shapes *when* the next attempt happens; the decisions
@@ -132,20 +129,28 @@ impl ExitTracker {
 /// What the ledger says about a position's entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EntryFate {
-    /// Landed (confirmed / reconciled) or no ledger record to consult.
+    /// Landed (confirmed, or reconciled without a failure) or no ledger record
+    /// to consult.
     Held,
     /// Still ambiguous: submitted / pending / not yet settled.
     Unknown,
-    /// Provably never landed: failed / expired.
+    /// Provably never landed: failed / expired / reconciled AS FAILED.
     Failed,
 }
 
-/// Classify an entry's ledger state for the sweeper. Pure.
-pub fn entry_fate(state: Option<ExecutionState>) -> EntryFate {
-    match state {
+/// Classify an entry's ledger RECORD for the sweeper. Pure.
+///
+/// The record — not just its state — is the input on purpose: `Reconciled`
+/// means "the chain was asked and answered", and the answer lives in the
+/// failure class. A reconciliation that recorded a failure proves the entry
+/// never landed, so the position must be cleaned up, not marked to market and
+/// sold. Reading only the state used to classify every `Reconciled` row as
+/// held, which kept a phantom holding alive and offered it for sale.
+pub fn entry_fate(record: Option<&bot_core::execution::ExecutionRecord>) -> EntryFate {
+    match record {
         None => EntryFate::Held,
-        Some(ExecutionState::Confirmed) | Some(ExecutionState::Reconciled) => EntryFate::Held,
-        Some(ExecutionState::Failed) | Some(ExecutionState::Expired) => EntryFate::Failed,
+        Some(r) if r.provably_not_landed() => EntryFate::Failed,
+        Some(r) if r.landed() => EntryFate::Held,
         Some(_) => EntryFate::Unknown,
     }
 }
@@ -253,7 +258,7 @@ impl Sniper {
             let fate = match &position.entry_signature {
                 Some(sig) if !sig.is_empty() => {
                     let rec = self.executor.ledger().get_by_signature(sig).await;
-                    entry_fate(rec.map(|r| r.state))
+                    entry_fate(rec.as_ref())
                 }
                 _ => EntryFate::Held,
             };
@@ -469,7 +474,7 @@ impl Sniper {
             .close_position(
                 &position.id,
                 PositionStatus::Failed,
-                "entry never landed (execution ledger: failed/expired)",
+                "entry never landed (execution ledger: failed/expired/reconciled-as-failed)",
             )
             .await
         {
@@ -582,12 +587,24 @@ impl Sniper {
         // Graduated (or curve unreadable): mark via a Jupiter sell quote of a
         // reference size, so the price reflects real book depth.
         let jupiter = Jupiter::new();
+        // The reference must be ONE WHOLE TOKEN of THIS mint. The sell path
+        // below already reads real decimals per route; the mark used to guess
+        // 6, so a 9-decimal mint was quoted at 0.001 of a token and marked
+        // 1000x too low — a healthy position read as a 99.9% loss.
+        let decimals = self.rpc.token_decimals(&mint).await.map_err(|e| {
+            BotError::invalid(format!(
+                "mint {mint} decimals unreadable; cannot mark the position: {e}"
+            ))
+        })?;
         let quote = jupiter
-            .quote(&QuoteRequest::new(mint, *WSOL_MINT, MARK_REFERENCE_RAW))
+            .quote(&QuoteRequest::new(
+                mint,
+                *WSOL_MINT,
+                maths::one_whole_token_raw(decimals),
+            ))
             .await?;
-        let out_sol = maths::lamports_to_sol(quote.out_amount_u64()?);
-        // Reference is 1 whole token (6dp), so out_sol is already SOL-per-token.
-        Ok(out_sol)
+        // Reference is one whole token, so out_sol is already SOL-per-token.
+        Ok(maths::lamports_to_sol(quote.out_amount_u64()?))
     }
 
     /// Sell `fraction` of a position, book the PnL, and close or trim it.
@@ -1033,6 +1050,23 @@ impl Sniper {
                 "platform fee appended to exit"
             );
             req = req.with_instruction(fee_ix);
+            // Batch 37: record the acting tenant's immutable fee PROJECTION
+            // (0076) for the exit, tied to the intent-time policy the adapter
+            // freezes under the tenant write scope — exactly as the entry
+            // direct-curve seam (batch 36). No-op in operator mode (no tenant
+            // context / no bound sink); never fails the exit.
+            crate::platform_fee::project_tenant_sniper_fee(
+                &self.state,
+                self.tenant.as_ref(),
+                self.fee_projection.as_ref(),
+                &cfg.platform_fee,
+                intent_id,
+                min_sol_output,
+                &self.wallet.pubkey,
+                self.state.execution_mode().await,
+                Venue::PumpFun.as_str(),
+            )
+            .await;
         }
         let result = self
             .run_exit_request(req, cfg, intent_id, &ctx.mint, sell_raw)
@@ -1547,25 +1581,83 @@ pub fn exit_intent_id_for(position: &Position, sell_raw: u64, route: EntryRoute)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bot_core::execution::ExecutionState;
+
+    /// A ledger record in `state`, optionally carrying a failure class.
+    fn rec(
+        state: ExecutionState,
+        failure: Option<bot_core::execution::FailureClass>,
+    ) -> bot_core::execution::ExecutionRecord {
+        let now = chrono::Utc::now();
+        bot_core::execution::ExecutionRecord {
+            intent_id: "int-test".into(),
+            module: "sniper".into(),
+            label: "entry".into(),
+            wallet: "w".into(),
+            symbol: "MINT".into(),
+            state,
+            attempts: 1,
+            signature: Some("sig".into()),
+            blockhash: None,
+            last_valid_block_height: None,
+            priority_fee_micro_lamports: 0,
+            failure,
+            error: None,
+            created_at: now,
+            updated_at: now,
+            entered_at: std::time::Instant::now(),
+        }
+    }
 
     #[test]
     fn entry_fate_classifies_ledger_states() {
         assert_eq!(entry_fate(None), EntryFate::Held);
-        assert_eq!(entry_fate(Some(ExecutionState::Confirmed)), EntryFate::Held);
-        assert_eq!(
-            entry_fate(Some(ExecutionState::Reconciled)),
-            EntryFate::Held
-        );
-        assert_eq!(entry_fate(Some(ExecutionState::Failed)), EntryFate::Failed);
-        assert_eq!(entry_fate(Some(ExecutionState::Expired)), EntryFate::Failed);
+        let confirmed = rec(ExecutionState::Confirmed, None);
+        assert_eq!(entry_fate(Some(&confirmed)), EntryFate::Held);
+        // Reconciled WITHOUT a failure: the chain confirmed the entry.
+        let reconciled_ok = rec(ExecutionState::Reconciled, None);
+        assert_eq!(entry_fate(Some(&reconciled_ok)), EntryFate::Held);
+        let failed = rec(ExecutionState::Failed, None);
+        assert_eq!(entry_fate(Some(&failed)), EntryFate::Failed);
+        let expired = rec(ExecutionState::Expired, None);
+        assert_eq!(entry_fate(Some(&expired)), EntryFate::Failed);
         for s in [
             ExecutionState::Created,
             ExecutionState::Validated,
             ExecutionState::Submitted,
             ExecutionState::Pending,
         ] {
-            assert_eq!(entry_fate(Some(s)), EntryFate::Unknown, "{s:?}");
+            let r = rec(s, None);
+            assert_eq!(entry_fate(Some(&r)), EntryFate::Unknown, "{s:?}");
         }
+    }
+
+    /// The defect this classifier used to have: EVERY `Reconciled` row was
+    /// read as a holding, so an entry the chain proved never landed stayed in
+    /// the book and was offered for sale. The failure class is the verdict.
+    #[test]
+    fn a_reconciliation_that_recorded_a_failure_is_not_a_holding() {
+        for class in [
+            bot_core::execution::FailureClass::Rejected,
+            bot_core::execution::FailureClass::BlockhashExpired,
+        ] {
+            let r = rec(ExecutionState::Reconciled, Some(class));
+            assert_eq!(
+                entry_fate(Some(&r)),
+                EntryFate::Failed,
+                "reconciled as {class:?} must be cleaned up, not sold"
+            );
+            assert!(r.provably_not_landed());
+            assert!(!r.landed());
+            assert!(r.can_rearm(), "one definition, not two");
+        }
+        // An ambiguous failure class does not make a reconciled row landed
+        // either: the reconciliation recorded a failure, so it did not land.
+        let r = rec(
+            ExecutionState::Reconciled,
+            Some(bot_core::execution::FailureClass::TransportAmbiguous),
+        );
+        assert_eq!(entry_fate(Some(&r)), EntryFate::Failed);
     }
 
     #[test]

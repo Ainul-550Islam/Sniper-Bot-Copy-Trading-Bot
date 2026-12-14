@@ -282,6 +282,7 @@ mod tests {
 
     #[test]
     fn paddle_not_configured_returns_typed_error() {
+        let _env = crate::test_env::PROCESS_ENV.blocking_lock();
         let prev = std::env::var("PADDLE_API_KEY").ok();
         std::env::remove_var("PADDLE_API_KEY");
         let err = PaddleAdapter::from_env();
@@ -297,6 +298,7 @@ mod tests {
 
     #[tokio::test]
     async fn paddle_checkout_requires_live_flag() {
+        let _live_billing = crate::test_env::PROCESS_ENV.lock().await;
         let prev_key = std::env::var("PADDLE_API_KEY").ok();
         let prev_live = std::env::var("LIVE_BILLING").ok();
         std::env::set_var("PADDLE_API_KEY", "paddle_test_12345678");
@@ -330,6 +332,7 @@ mod tests {
     /// a configured key alone must never silently arm live billing.
     #[tokio::test]
     async fn paddle_live_checkout_requires_live_billing_opt_in() {
+        let _live_billing = crate::test_env::PROCESS_ENV.lock().await;
         let key = std::env::var("PADDLE_API_KEY")
             .ok()
             .filter(|v| !v.trim().is_empty());
@@ -414,6 +417,7 @@ mod tests {
 
     #[tokio::test]
     async fn paddle_handles_401_without_leaking_key() {
+        let _live_billing = crate::test_env::PROCESS_ENV.lock().await;
         let prev_live = std::env::var("LIVE_BILLING").ok();
         std::env::set_var("LIVE_BILLING", "1");
         let base = mock_paddle_server(401, serde_json::json!({"error": "unauthorized"})).await;
@@ -440,6 +444,7 @@ mod tests {
 
     #[tokio::test]
     async fn paddle_handles_500_without_leaking_key() {
+        let _live_billing = crate::test_env::PROCESS_ENV.lock().await;
         let prev_live = std::env::var("LIVE_BILLING").ok();
         std::env::set_var("LIVE_BILLING", "1");
         let base = mock_paddle_server(500, serde_json::json!({"error": "internal"})).await;
@@ -466,6 +471,7 @@ mod tests {
 
     #[tokio::test]
     async fn paddle_handles_malformed_json() {
+        let _live_billing = crate::test_env::PROCESS_ENV.lock().await;
         let prev_live = std::env::var("LIVE_BILLING").ok();
         std::env::set_var("LIVE_BILLING", "1");
         use axum::{routing::post, Router};
@@ -498,6 +504,7 @@ mod tests {
 
     #[tokio::test]
     async fn paddle_handles_missing_url() {
+        let _live_billing = crate::test_env::PROCESS_ENV.lock().await;
         let prev_live = std::env::var("LIVE_BILLING").ok();
         std::env::set_var("LIVE_BILLING", "1");
         let base = mock_paddle_server(200, serde_json::json!({"data": {"id": "paddle_123"}})).await;
@@ -523,6 +530,7 @@ mod tests {
 
     #[tokio::test]
     async fn paddle_propagates_idempotency_key() {
+        let _live_billing = crate::test_env::PROCESS_ENV.lock().await;
         let prev_live = std::env::var("LIVE_BILLING").ok();
         std::env::set_var("LIVE_BILLING", "1");
         use axum::{http::HeaderMap, routing::post, Json, Router};
@@ -572,6 +580,7 @@ mod tests {
 
     #[tokio::test]
     async fn paddle_missing_session_id_is_an_error() {
+        let _live_billing = crate::test_env::PROCESS_ENV.lock().await;
         let prev_live = std::env::var("LIVE_BILLING").ok();
         std::env::set_var("LIVE_BILLING", "1");
         // 200 with a URL but no id: the fabricated "paddle_session" placeholder
@@ -603,6 +612,7 @@ mod tests {
 
     #[tokio::test]
     async fn paddle_timeout_is_a_bounded_classified_error() {
+        let _live_billing = crate::test_env::PROCESS_ENV.lock().await;
         let prev_live = std::env::var("LIVE_BILLING").ok();
         std::env::set_var("LIVE_BILLING", "1");
         use axum::{routing::post, Router};

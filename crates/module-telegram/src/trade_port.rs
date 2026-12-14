@@ -241,6 +241,11 @@ impl PortMode {
     }
 }
 
+use crate::port_views::{
+    CopyAction, CopySettings, FollowedLeader, OrderSummary, PositionPage, PositionSummary,
+    ReferralSummary, SnipeAction, SnipeSettings, WalletSummary,
+};
+
 /// The seam the server implements in Batch 07.
 ///
 /// Every method is `async` and fallible; implementations MUST NOT panic and
@@ -261,6 +266,122 @@ pub trait TradeCommandPort: Send + Sync {
 
     /// The current execution mode and live-gate state.
     async fn current_mode(&self) -> Result<PortMode, PortError>;
+
+    // ---------------------------------------------------------------------
+    // Part A batch 19 — menu views and menu intents.
+    //
+    // EVERY method below defaults to `PortError::Unavailable`. That is the
+    // whole point: an implementation that has not wired a view yet makes the
+    // menu REFUSE with an honest message instead of inventing an empty list,
+    // a zero balance or a "success". Adding a method here therefore cannot
+    // break an existing implementor and cannot silently fake data.
+    //
+    // None of these methods places an order. The only money-moving methods
+    // remain `place_buy` / `place_sell`, reachable solely through the
+    // consent-gated console.
+    // ---------------------------------------------------------------------
+
+    /// Wallets the operator may trade from (public data only, never keys).
+    async fn wallets(&self, _organization_id: &str) -> Result<Vec<WalletSummary>, PortError> {
+        Err(PortError::Unavailable(
+            "wallet views are not provided by this deployment".into(),
+        ))
+    }
+
+    /// Select a different trading wallet by its opaque custody id.
+    async fn switch_wallet(
+        &self,
+        _organization_id: &str,
+        _wallet_id: &str,
+    ) -> Result<WalletSummary, PortError> {
+        Err(PortError::Unavailable(
+            "wallet switching is not provided by this deployment".into(),
+        ))
+    }
+
+    /// Ask custody to create a wallet. Returns PUBLIC data only.
+    async fn create_wallet(
+        &self,
+        _organization_id: &str,
+        _label: &str,
+    ) -> Result<WalletSummary, PortError> {
+        Err(PortError::Unavailable(
+            "wallet creation is not provided by this deployment".into(),
+        ))
+    }
+
+    /// One page of open positions.
+    async fn positions(
+        &self,
+        _organization_id: &str,
+        _page: u32,
+        _page_size: u32,
+    ) -> Result<PositionPage, PortError> {
+        Err(PortError::Unavailable(
+            "position views are not provided by this deployment".into(),
+        ))
+    }
+
+    /// Resting limit orders and DCA schedules.
+    async fn open_orders(&self, _organization_id: &str) -> Result<Vec<OrderSummary>, PortError> {
+        Err(PortError::Unavailable(
+            "order views are not provided by this deployment".into(),
+        ))
+    }
+
+    /// Cancel one resting order / DCA schedule by its backend id.
+    async fn cancel_order(
+        &self,
+        _organization_id: &str,
+        _order_id: &str,
+    ) -> Result<OrderSummary, PortError> {
+        Err(PortError::Unavailable(
+            "order cancellation is not provided by this deployment".into(),
+        ))
+    }
+
+    /// Current copy-trading settings.
+    async fn copy_settings(&self, _organization_id: &str) -> Result<CopySettings, PortError> {
+        Err(PortError::Unavailable(
+            "copy settings are not provided by this deployment".into(),
+        ))
+    }
+
+    /// Apply a copy-settings change and return the resulting state.
+    async fn apply_copy_action(
+        &self,
+        _organization_id: &str,
+        _action: &CopyAction,
+    ) -> Result<CopySettings, PortError> {
+        Err(PortError::Unavailable(
+            "copy control is not provided by this deployment".into(),
+        ))
+    }
+
+    /// Current auto-snipe settings.
+    async fn snipe_settings(&self, _organization_id: &str) -> Result<SnipeSettings, PortError> {
+        Err(PortError::Unavailable(
+            "snipe settings are not provided by this deployment".into(),
+        ))
+    }
+
+    /// Apply an auto-snipe change and return the resulting state.
+    async fn apply_snipe_action(
+        &self,
+        _organization_id: &str,
+        _action: &SnipeAction,
+    ) -> Result<SnipeSettings, PortError> {
+        Err(PortError::Unavailable(
+            "snipe control is not provided by this deployment".into(),
+        ))
+    }
+
+    /// Referral link, earnings and payout status.
+    async fn referral_summary(&self, _organization_id: &str) -> Result<ReferralSummary, PortError> {
+        Err(PortError::Unavailable(
+            "referral views are not provided by this deployment".into(),
+        ))
+    }
 
     /// Dispatch on `req.action`. Implementations normally leave this default
     /// in place; it exists so callers never have to match on the action
@@ -288,6 +409,31 @@ pub struct FakeTradePort {
     orders: Mutex<Vec<OrderRequest>>,
     /// Idempotency key → (payload digest, receipt) of the first execution.
     receipts: Mutex<HashMap<Uuid, (String, ExecutionReceipt)>>,
+    /// Menu views (Part A batch 19). `None` = this double serves no views, so
+    /// every view method keeps the trait's `Unavailable` default and the
+    /// menus must refuse. Tests set it to exercise the served path.
+    views: Mutex<Option<FakeViews>>,
+}
+
+/// The menu-view state a [`FakeTradePort`] can serve (Part A batch 19).
+///
+/// Default is an empty but AVAILABLE view set: no wallets, no positions, no
+/// orders, copy paused with zero caps, snipe disabled with zero caps. That is
+/// a real "nothing configured" answer, distinct from `Unavailable`.
+#[derive(Debug, Clone, Default)]
+pub struct FakeViews {
+    /// Wallets, in display order.
+    pub wallets: Vec<WalletSummary>,
+    /// Positions, in display order (the port paginates them).
+    pub positions: Vec<PositionSummary>,
+    /// Resting orders / DCA schedules.
+    pub orders: Vec<OrderSummary>,
+    /// Copy settings.
+    pub copy: CopySettings,
+    /// Snipe settings.
+    pub snipe: SnipeSettings,
+    /// Referral state.
+    pub referral: ReferralSummary,
 }
 
 impl Default for FakeTradePort {
@@ -319,6 +465,7 @@ impl FakeTradePort {
             forced_error: Mutex::new(None),
             orders: Mutex::new(Vec::new()),
             receipts: Mutex::new(HashMap::new()),
+            views: Mutex::new(None),
         }
     }
 
@@ -355,6 +502,22 @@ impl FakeTradePort {
     }
 
     /// Stop failing.
+    /// Serve `views` from the menu-view methods (Part A batch 19).
+    pub fn set_views(&self, views: FakeViews) {
+        *self.views.lock().expect("fake port views lock") = Some(views);
+    }
+
+    /// Stop serving views: every view method returns `Unavailable` again.
+    pub fn clear_views(&self) {
+        *self.views.lock().expect("fake port views lock") = None;
+    }
+
+    /// The currently served views, when any (test assertions).
+    pub fn views_snapshot(&self) -> Option<FakeViews> {
+        self.views.lock().expect("fake port views lock").clone()
+    }
+
+    /// Stop forcing an error: `place_*` behaves normally again.
     pub fn clear_failure(&self) {
         *self.forced_error.lock().expect("fake port error lock") = None;
     }
@@ -462,6 +625,226 @@ impl TradeCommandPort for FakeTradePort {
 
     async fn current_mode(&self) -> Result<PortMode, PortError> {
         Ok(*self.mode.lock().expect("fake port mode lock"))
+    }
+    async fn wallets(&self, _organization_id: &str) -> Result<Vec<WalletSummary>, PortError> {
+        let guard = self.views.lock().expect("fake port views lock");
+        match guard.as_ref() {
+            Some(v) => Ok(v.wallets.clone()),
+            None => Err(PortError::Unavailable(
+                "wallet views are not provided by this deployment".into(),
+            )),
+        }
+    }
+
+    async fn switch_wallet(
+        &self,
+        _organization_id: &str,
+        wallet_id: &str,
+    ) -> Result<WalletSummary, PortError> {
+        let mut guard = self.views.lock().expect("fake port views lock");
+        let v = guard.as_mut().ok_or_else(|| {
+            PortError::Unavailable("wallet switching is not provided by this deployment".into())
+        })?;
+        if !v.wallets.iter().any(|w| w.id == wallet_id) {
+            return Err(PortError::Unavailable(format!(
+                "unknown wallet id {wallet_id}"
+            )));
+        }
+        for w in v.wallets.iter_mut() {
+            w.active = w.id == wallet_id;
+        }
+        Ok(v.wallets
+            .iter()
+            .find(|w| w.id == wallet_id)
+            .expect("checked above")
+            .clone())
+    }
+
+    async fn create_wallet(
+        &self,
+        _organization_id: &str,
+        label: &str,
+    ) -> Result<WalletSummary, PortError> {
+        let mut guard = self.views.lock().expect("fake port views lock");
+        let v = guard.as_mut().ok_or_else(|| {
+            PortError::Unavailable("wallet creation is not provided by this deployment".into())
+        })?;
+        let n = v.wallets.len() + 1;
+        let created = WalletSummary {
+            id: format!("w{n}"),
+            label: label.to_string(),
+            // A clearly fake PUBLIC address. Never key material.
+            address: format!("FakeWalletAddress{n}"),
+            active: false,
+            balance_lamports: Some(0),
+        };
+        v.wallets.push(created.clone());
+        Ok(created)
+    }
+
+    async fn positions(
+        &self,
+        _organization_id: &str,
+        page: u32,
+        page_size: u32,
+    ) -> Result<PositionPage, PortError> {
+        let guard = self.views.lock().expect("fake port views lock");
+        let v = guard.as_ref().ok_or_else(|| {
+            PortError::Unavailable("position views are not provided by this deployment".into())
+        })?;
+        if page_size == 0 {
+            return Err(PortError::Unavailable("page size must be > 0".into()));
+        }
+        let total = v.positions.len() as u64;
+        let start = (page as usize).saturating_mul(page_size as usize);
+        let end = start
+            .saturating_add(page_size as usize)
+            .min(v.positions.len());
+        let items = if start >= v.positions.len() {
+            Vec::new()
+        } else {
+            v.positions[start..end].to_vec()
+        };
+        Ok(PositionPage {
+            items,
+            page,
+            page_size,
+            total,
+            has_more: (end as u64) < total,
+        })
+    }
+
+    async fn open_orders(&self, _organization_id: &str) -> Result<Vec<OrderSummary>, PortError> {
+        let guard = self.views.lock().expect("fake port views lock");
+        match guard.as_ref() {
+            Some(v) => Ok(v.orders.clone()),
+            None => Err(PortError::Unavailable(
+                "order views are not provided by this deployment".into(),
+            )),
+        }
+    }
+
+    async fn cancel_order(
+        &self,
+        _organization_id: &str,
+        order_id: &str,
+    ) -> Result<OrderSummary, PortError> {
+        let mut guard = self.views.lock().expect("fake port views lock");
+        let v = guard.as_mut().ok_or_else(|| {
+            PortError::Unavailable("order cancellation is not provided by this deployment".into())
+        })?;
+        let row = v
+            .orders
+            .iter_mut()
+            .find(|o| o.id == order_id)
+            .ok_or_else(|| PortError::Unavailable(format!("unknown order id {order_id}")))?;
+        row.status = "canceled".to_string();
+        Ok(row.clone())
+    }
+
+    async fn copy_settings(&self, _organization_id: &str) -> Result<CopySettings, PortError> {
+        let guard = self.views.lock().expect("fake port views lock");
+        match guard.as_ref() {
+            Some(v) => Ok(v.copy.clone()),
+            None => Err(PortError::Unavailable(
+                "copy settings are not provided by this deployment".into(),
+            )),
+        }
+    }
+
+    async fn apply_copy_action(
+        &self,
+        _organization_id: &str,
+        action: &CopyAction,
+    ) -> Result<CopySettings, PortError> {
+        let mut guard = self.views.lock().expect("fake port views lock");
+        let v = guard.as_mut().ok_or_else(|| {
+            PortError::Unavailable("copy control is not provided by this deployment".into())
+        })?;
+        match action {
+            CopyAction::Follow { leader, size_bps } => {
+                if *size_bps == 0 || *size_bps > 10_000 {
+                    return Err(PortError::RiskRejected(
+                        "mirror sizing must be 1..=10000 bps".into(),
+                    ));
+                }
+                match v.copy.followed.iter_mut().find(|f| f.address == *leader) {
+                    Some(f) => f.size_bps = *size_bps,
+                    None => v.copy.followed.push(FollowedLeader {
+                        address: leader.clone(),
+                        label: None,
+                        size_bps: *size_bps,
+                    }),
+                }
+            }
+            CopyAction::Unfollow { leader } => {
+                v.copy.followed.retain(|f| f.address != *leader);
+            }
+            CopyAction::Pause => v.copy.paused = true,
+            CopyAction::Resume => v.copy.paused = false,
+            CopyAction::SetCaps {
+                max_order_lamports,
+                daily_cap_lamports,
+            } => {
+                if max_order_lamports > daily_cap_lamports {
+                    return Err(PortError::RiskRejected(
+                        "per-order cap cannot exceed the daily cap".into(),
+                    ));
+                }
+                v.copy.max_order_lamports = *max_order_lamports;
+                v.copy.daily_cap_lamports = *daily_cap_lamports;
+            }
+        }
+        Ok(v.copy.clone())
+    }
+
+    async fn snipe_settings(&self, _organization_id: &str) -> Result<SnipeSettings, PortError> {
+        let guard = self.views.lock().expect("fake port views lock");
+        match guard.as_ref() {
+            Some(v) => Ok(v.snipe.clone()),
+            None => Err(PortError::Unavailable(
+                "snipe settings are not provided by this deployment".into(),
+            )),
+        }
+    }
+
+    async fn apply_snipe_action(
+        &self,
+        _organization_id: &str,
+        action: &SnipeAction,
+    ) -> Result<SnipeSettings, PortError> {
+        let mut guard = self.views.lock().expect("fake port views lock");
+        let v = guard.as_mut().ok_or_else(|| {
+            PortError::Unavailable("snipe control is not provided by this deployment".into())
+        })?;
+        match action {
+            SnipeAction::Enable => v.snipe.enabled = true,
+            SnipeAction::Disable => v.snipe.enabled = false,
+            SnipeAction::SetCaps {
+                max_order_lamports,
+                daily_cap_lamports,
+            } => {
+                if max_order_lamports > daily_cap_lamports {
+                    return Err(PortError::RiskRejected(
+                        "per-order cap cannot exceed the daily cap".into(),
+                    ));
+                }
+                v.snipe.max_order_lamports = *max_order_lamports;
+                v.snipe.daily_cap_lamports = *daily_cap_lamports;
+            }
+            SnipeAction::SetFilters { filters } => v.snipe.filters = filters.clone(),
+        }
+        Ok(v.snipe.clone())
+    }
+
+    async fn referral_summary(&self, _organization_id: &str) -> Result<ReferralSummary, PortError> {
+        let guard = self.views.lock().expect("fake port views lock");
+        match guard.as_ref() {
+            Some(v) => Ok(v.referral.clone()),
+            None => Err(PortError::Unavailable(
+                "referral views are not provided by this deployment".into(),
+            )),
+        }
     }
 }
 

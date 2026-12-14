@@ -46,13 +46,40 @@ state.
 3. A standby picks the released roles up **immediately** (release, not
    expiry — no lease-TTL wait).
 4. Start the new version; watch it go `starting → recovering → ready` and
-   its `ha.recovery.completed` audit line.
+   its `ha.recovery.completed` audit line. A worker whose durable state could
+   NOT be proven stops at `recovery_required` instead: `/ready` names the
+   blocker (see §2.1) and the deployment refuses new entries until it is
+   cleared. Do not force traffic onto it.
 5. Repeat. Never restart two workers at once in active/passive: the second
    one has nowhere to fail over to.
 
 If a worker is killed instead of drained, its leases expire after
 `role_lease_secs` and are taken over then; nothing is lost, the gap is just
 longer.
+
+### 2.1 What "recovery complete" now requires
+
+`recovery_complete` is set only when the startup evidence is clean. Any of
+these leaves the worker in `recovery_required`, NOT READY, with the reason in
+`/ready` and in the `ledger` recovery record:
+
+| Blocker | What it means | Operator action |
+|---|---|---|
+| accounting journal unavailable | the ledger journal could not be read, so the book is not proven | restore database access, restart |
+| journal events failed validation/replay | rows exist that cannot be replayed | inspect `accounting_findings`, book corrections |
+| accounting events still pending | applied-but-unjournaled money events | let the flush finish; investigate the journal write path |
+| open positions with no ledger history | module truth the ledger cannot explain | book an opening `correction` per position (ACCOUNTING-LEDGER §8) |
+| kill-switch journal unreadable | the operator's runtime emergency stops are UNKNOWN | restore journal access; entries stay refused until then |
+| feed cursors unreadable | the durable resume positions could not be read, so "resumed 0 cursors" would be a lie | restore store access, restart |
+
+The last row is deliberately fail-closed: an emergency stop lives in that
+journal, and "could not read it" must never be treated as "no switch was
+engaged". While it holds, `global_risk` refuses every NEW entry with
+`switch_journal_unavailable`; protective exits, cancels and reconciliation
+keep running. A later successful restore clears the latch by itself.
+
+Three dependencies are reported by name so `/ready` explains itself:
+`accounting`, `kill_switch_journal` and `feed_cursors`.
 
 ---
 
@@ -69,6 +96,11 @@ longer.
 | `ha_cursor_lag_secs{feed}` rising | the consumer is behind or the feed stopped |
 | `ha_replay_events_total{outcome="duplicate"}` | normal after a restart; sustained growth means a feed is re-delivering |
 | `ha_recovery_failures_total` | a recovery step could not complete (usually the journal) |
+| `bot_journal_dead_letter_total{journal}` | a journal record could not be written after bounded retries and was parked in `journal-dead-letter.jsonl` — replay it (BACKUP-RESTORE) |
+| `bot_journal_lag_skipped_total` | the journal consumer fell behind the event bus and skipped events; each lag also writes a `gap` row to the dead-letter file |
+| `bot_journal_rotation_failures_total{journal}` | rotation failed; the live file keeps growing |
+| `bot_execution_sink_failures_total{state}` | an execution transition could not be persisted |
+| `bot_execution_unpersisted_intents` | intents whose latest transition has no durable row — the ledger's `unpersisted_transitions()` lists them with the error |
 
 Audit stream: `actor = ha`, actions `ha.worker.*`, `ha.lease.*`,
 `ha.recovery.*`, `ha.feed.*`, `ha.readiness`, `ha.shutdown`.

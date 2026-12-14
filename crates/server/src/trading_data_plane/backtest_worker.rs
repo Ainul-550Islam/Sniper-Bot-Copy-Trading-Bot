@@ -434,6 +434,7 @@ mod tests {
 
     #[test]
     fn synthetic_gate_is_closed_unless_exactly_one() {
+        let _env = crate::test_env::PROCESS_ENV.blocking_lock();
         // Serialised by a single test: env vars are process-global.
         std::env::remove_var(ALLOW_SYNTHETIC_ENV);
         assert!(!synthetic_runs_allowed());

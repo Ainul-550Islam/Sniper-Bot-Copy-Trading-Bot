@@ -67,6 +67,24 @@ pub trait RiskStore: Send + Sync {
 
     /// Remove a completed reservation. Expiry remains the crash-recovery path.
     async fn release_entry_reservation(&self, _reservation_id: &str) {}
+
+    /// Extend a LIVE reservation's lease by a new absolute expiry.
+    ///
+    /// `false` means the cluster-wide capacity guarantee is **lost**: the row
+    /// is gone (it expired and was purged, or was released) or the store could
+    /// not be written. A renewal must never resurrect an expired row — by then
+    /// another replica may already have been admitted against that capacity,
+    /// so the only safe answer is "you no longer hold it".
+    ///
+    /// The default is `true` for stores that do not share reservations: there
+    /// is no row to lose, and the in-process book is the whole truth.
+    async fn renew_entry_reservation(
+        &self,
+        _reservation_id: &str,
+        _expires_at: DateTime<Utc>,
+    ) -> bool {
+        true
+    }
 }
 
 /// In-memory journal. Bounded decision ring (newest kept).

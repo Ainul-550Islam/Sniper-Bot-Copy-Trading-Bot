@@ -109,6 +109,7 @@ mod tests {
 
     #[test]
     fn export_preflight_without_db_fails() {
+        let _env = crate::test_env::PROCESS_ENV.blocking_lock();
         // Ensure DATABASE_URL unset for test
         let prev = std::env::var("DATABASE_URL").ok();
         std::env::remove_var("DATABASE_URL");

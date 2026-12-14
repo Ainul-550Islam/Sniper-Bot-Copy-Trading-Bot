@@ -590,16 +590,13 @@ mod tests {
 
     #[tokio::test]
     async fn sign_without_credentials_fails_closed_before_any_request() {
-        let _lock = crate::custody::test_support::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _env = crate::test_env::PROCESS_ENV.lock().await;
         std::env::remove_var("AWS_ACCESS_KEY_ID");
         std::env::remove_var("AWS_SECRET_ACCESS_KEY");
         std::env::set_var("KMS_KEY_ID", "k1");
         let (config, state) = KmsConfig::from_env();
         assert!(!state.ready());
         let client = KmsClient::new(&config);
-        drop(_lock); // release the env lock before awaiting
         let err = client
             .sign_ed25519("k1", b"message")
             .await
@@ -611,9 +608,7 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn sign_against_unreachable_endpoint_fails_closed_with_typed_error() {
-        let _lock = crate::custody::test_support::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _env = crate::test_env::PROCESS_ENV.lock().await;
         std::env::set_var("KMS_KEY_ID", "k1");
         std::env::set_var("KMS_REGION", "us-east-1");
         std::env::set_var("KMS_ENDPOINT", "http://127.0.0.1:1");
@@ -641,9 +636,7 @@ mod tests {
 
     #[test]
     fn client_debug_contains_no_secret_material() {
-        let _lock = crate::custody::test_support::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _env = crate::test_env::PROCESS_ENV.blocking_lock();
         std::env::set_var("AWS_ACCESS_KEY_ID", "AKIAEXAMPLE");
         std::env::set_var(
             "AWS_SECRET_ACCESS_KEY",

@@ -59,6 +59,50 @@ def split_remaining(status: str) -> str:
     return ""
 
 
+# Every status keyword the gap table uses. A row whose status starts with
+# anything else is kept as OTHER — never dropped.
+STATUS_KINDS = {
+    "OPEN",
+    "DONE",
+    "PARTIAL",
+    "HISTORICAL",
+    "NOT_RUN",
+    "NOT",
+    "IMPLEMENTED",
+    "UPDATED",
+    "NOTE",
+}
+
+# A literal `||` inside a cell is CONTENT (SQL concatenation in the evidence
+# column), not a column separator. Protect it before splitting so a cell like
+# `hashtext('tenant:' || organization_id)` is not torn into three cells.
+_PIPE = "\x00DOUBLEPIPE\x00"
+
+
+def split_cells(line: str) -> list[str]:
+    protected = line.replace("||", _PIPE)
+    return [
+        c.strip().replace(_PIPE, "||")
+        for c in protected.strip().strip("|").split("|")
+    ]
+
+
+# Two rows were written on ONE physical line, joined by ` || ` (the first
+# row lost its trailing pipe, the next lost its leading one). A naive split
+# silently loses the second row: its name lands inside the first row's
+# evidence cell. The separator is only a GLUE when what follows really looks
+# like a new row — `Name | STATUS …`. A literal `||` inside inline code
+# (SQL concatenation) does not match and stays content.
+_GLUE = re.compile(
+    r"\s*\|\|\s*(?=[^|]{1,200}\|\s*(?:" + "|".join(sorted(STATUS_KINDS)) + r")\b)"
+)
+
+
+def unglue(line: str) -> list[list[str]]:
+    """Split physically glued table rows into one cell list per row."""
+    return [split_cells(seg) for seg in _GLUE.split(line)]
+
+
 def parse() -> list[dict]:
     rows: list[dict] = []
     section = ""
@@ -69,29 +113,29 @@ def parse() -> list[dict]:
             continue
         if not stripped.startswith("|"):
             continue
-        parts = [p.strip() for p in stripped.strip("|").split("|")]
-        if len(parts) < 2:
-            continue
-        name, status = parts[0], parts[1]
-        evidence = parts[2] if len(parts) > 2 else ""
-        if name.lower() in SKIP_NAMES or status.lower() in ("status", ""):
-            continue
-        if set(status) <= {"-", " "}:
-            continue
-        kind = status.split(" ")[0].rstrip("—").strip()
-        if kind not in {"OPEN", "DONE", "PARTIAL", "HISTORICAL", "NOT_RUN", "NOT", "IMPLEMENTED", "UPDATED"}:
-            kind = "OTHER"
-        rows.append(
-            {
-                "name": name,
-                "status": status,
-                "kind": kind,
-                "remaining": split_remaining(status),
-                "needs": classify(name, status),
-                "evidence": evidence,
-                "section": section,
-            }
-        )
+        for parts in unglue(stripped):
+            if len(parts) < 2:
+                continue
+            name, status = parts[0], parts[1]
+            evidence = parts[2] if len(parts) > 2 else ""
+            if name.lower() in SKIP_NAMES or status.lower() in ("status", ""):
+                continue
+            if set(status) <= {"-", " "}:
+                continue
+            kind = status.split(" ")[0].rstrip("—").strip()
+            if kind not in STATUS_KINDS:
+                kind = "OTHER"
+            rows.append(
+                {
+                    "name": name,
+                    "status": status,
+                    "kind": kind,
+                    "remaining": split_remaining(status),
+                    "needs": classify(name, status),
+                    "evidence": evidence,
+                    "section": section,
+                }
+            )
     return rows
 
 
@@ -114,13 +158,33 @@ def main() -> int:
 
     open_rows = by.get("OPEN", [])
     partial = by.get("PARTIAL", [])
+    # Every non-DONE kind must appear in exactly one bucket, including NOTE
+    # and OTHER. Before this, NOTE rows were counted in `incomplete` but in
+    # none of the three buckets, so the printed sum did not add up.
     other = [
         r
         for r in rows
-        if r["kind"] in {"HISTORICAL", "NOT_RUN", "NOT", "IMPLEMENTED", "UPDATED"}
+        if r["kind"]
+        in {"HISTORICAL", "NOT_RUN", "NOT", "IMPLEMENTED", "UPDATED", "NOTE", "OTHER"}
     ]
     done = by.get("DONE", [])
     incomplete = [r for r in rows if r["kind"] != "DONE"]
+    # The headline arithmetic is a contract, not a hope: fail loudly instead
+    # of publishing a breakdown that does not sum to its own total.
+    if len(incomplete) != len(open_rows) + len(partial) + len(other):
+        print(
+            "regen-open-remaining: breakdown does not sum: "
+            f"incomplete={len(incomplete)} vs OPEN={len(open_rows)} + "
+            f"PARTIAL={len(partial)} + other={len(other)}",
+            file=sys.stderr,
+        )
+        return 1
+    if len(rows) != len(done) + len(incomplete):
+        print(
+            "regen-open-remaining: DONE + incomplete != total rows",
+            file=sys.stderr,
+        )
+        return 1
 
     def counts(kind_list):
         c = {"CODE": 0, "EXTERNAL": 0, "APPROVAL": 0}

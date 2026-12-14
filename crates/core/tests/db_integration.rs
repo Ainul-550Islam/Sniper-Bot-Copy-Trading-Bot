@@ -74,6 +74,22 @@ async fn chain_test_guard() -> tokio::sync::MutexGuard<'static, ()> {
     AUDIT_CHAIN_TEST_LOCK.lock().await
 }
 
+/// Remove another suite's PLACEHOLDER audit rows before verifying the global
+/// chain. `rls_isolation` seeds rows with `prev_hash='previous'`/`hash='event'`
+/// to exercise RLS and deletes them again; if it fails partway they stay behind
+/// and every chain verification here reports tampering that test wrote. The
+/// predicate matches only those placeholders — never a real audit event, and
+/// never a row this suite appended (those are keyed by `run_id()` target).
+async fn clear_foreign_placeholder_rows(db: &Database) {
+    sqlx::query(
+        "DELETE FROM audit_events
+          WHERE actor = 'rls-test' AND prev_hash = 'previous' AND hash = 'event'",
+    )
+    .execute(db.pool())
+    .await
+    .expect("clear foreign placeholder audit rows (test-only)");
+}
+
 #[tokio::test]
 async fn migrations_apply_and_report() {
     let Some(db) = setup().await else { return };
@@ -259,6 +275,7 @@ async fn an_expired_dedup_key_stops_gating_reads_and_marks() {
 async fn audit_chain_verifies_and_detects_tampering() {
     let _chain = chain_test_guard().await;
     let Some(db) = setup().await else { return };
+    clear_foreign_placeholder_rows(&db).await;
     let run = run_id();
     let repo = AuditRepo::new(db.clone());
     for i in 0..5 {
@@ -315,6 +332,7 @@ async fn audit_chain_detects_reorder_missing_and_duplicate() {
     // jsonb, and every content column feeds the recomputed hash, so any
     // representation change is caught as a modification.
     let Some(db) = setup().await else { return };
+    clear_foreign_placeholder_rows(&db).await;
     let repo = AuditRepo::new(db.clone());
     let run = run_id();
 
@@ -442,6 +460,7 @@ async fn audit_chain_survives_concurrent_appends() {
     // transaction-scoped advisory lock. This test exercises the production
     // shape: N concurrent appenders over ONE shared pool.
     let Some(db) = setup().await else { return };
+    clear_foreign_placeholder_rows(&db).await;
     let run = run_id();
     let repo = AuditRepo::new(db.clone());
 

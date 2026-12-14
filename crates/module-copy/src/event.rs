@@ -574,6 +574,9 @@ pub enum RejectReason {
     SlippageLimit,
     /// Any other risk-engine rejection.
     RiskRejected,
+    /// The frozen-policy artifact could not be persisted (fail closed):
+    /// a decision that cannot be explained afterwards must not be executed.
+    PolicyUnavailable,
     /// The ownership store was unavailable (fail closed).
     OwnershipUnavailable,
     /// Another replica owns the entry / exit.
@@ -613,6 +616,7 @@ impl RejectReason {
             RejectReason::ExposureLimit => "EXPOSURE_LIMIT",
             RejectReason::SlippageLimit => "SLIPPAGE_LIMIT",
             RejectReason::RiskRejected => "RISK_REJECTED",
+            RejectReason::PolicyUnavailable => "POLICY_UNAVAILABLE",
             RejectReason::OwnershipUnavailable => "OWNERSHIP_UNAVAILABLE",
             RejectReason::OwnershipLost => "OWNERSHIP_LOST",
             RejectReason::ExecutionFailed => "EXECUTION_FAILED",
@@ -659,7 +663,7 @@ impl RejectReason {
     }
 
     /// Every reason (dashboards, tests).
-    pub const ALL: [RejectReason; 30] = [
+    pub const ALL: [RejectReason; 31] = [
         RejectReason::InvalidEvent,
         RejectReason::DuplicateEvent,
         RejectReason::DedupUnavailable,
@@ -687,6 +691,7 @@ impl RejectReason {
         RejectReason::ExposureLimit,
         RejectReason::SlippageLimit,
         RejectReason::RiskRejected,
+        RejectReason::PolicyUnavailable,
         RejectReason::OwnershipUnavailable,
         RejectReason::OwnershipLost,
         RejectReason::ExecutionFailed,
@@ -750,6 +755,7 @@ impl CopyOutcome {
         let stage = if rejection.reason == RejectReason::ExecutionFailed
             || rejection.reason == RejectReason::BalanceUnavailable
             || rejection.reason == RejectReason::OwnershipUnavailable
+            || rejection.reason == RejectReason::PolicyUnavailable
             || rejection.reason == RejectReason::DedupUnavailable
         {
             CopyStage::Failed
@@ -1070,7 +1076,7 @@ impl CopyBot {
         // ---- 8. risk gate 2: sizing + hard limits ------------------------
         let slippage_pct = plan.slippage_pct;
         let slippage_bps = (slippage_pct * 100.0).round() as u64;
-        let decision = self
+        let mut decision = self
             .risk
             .check_entry(&EntryRequest {
                 module: BotModule::Copy,
@@ -1117,6 +1123,10 @@ impl CopyBot {
                 )
                 .await;
         }
+        // Hold the aggregate-capacity reservation with a progress heartbeat
+        // for the WHOLE mirrored entry, including the confirmation wait. The
+        // decision keeps every other field; only the lease moves out.
+        let _entry_lease = decision.take_reservation().map(|r| r.with_heartbeat());
         let sized = decision.sized_quote;
         tl.mark("risk");
         metrics::count_stage(CopyStage::RiskApproved);
@@ -1424,9 +1434,11 @@ impl CopyBot {
         let res = crate::exit::sell_position(
             &self.state,
             &self.rpc,
+            &self.jupiter,
             &self.wallet,
             &mut self.executor,
             self.tenant.as_ref(),
+            self.fee_projection.as_ref(),
             &self.layouts,
             &self.risk,
             &position,

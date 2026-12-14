@@ -190,9 +190,7 @@ mod tests {
 
     #[test]
     fn from_env_reports_missing_references() {
-        let _lock = crate::custody::test_support::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _env = crate::test_env::PROCESS_ENV.blocking_lock();
         env_isolated(
             &[
                 ("KMS_KEY_ID", None),
@@ -220,9 +218,7 @@ mod tests {
 
     #[test]
     fn from_env_reads_references_and_credentials_state() {
-        let _lock = crate::custody::test_support::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _env = crate::test_env::PROCESS_ENV.blocking_lock();
         env_isolated(
             &[
                 ("KMS_KEY_ID", Some("1234abcd-12ab-34cd-56ef-1234567890ab")),
@@ -242,9 +238,7 @@ mod tests {
 
     #[test]
     fn custom_endpoint_is_honored() {
-        let _lock = crate::custody::test_support::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _env = crate::test_env::PROCESS_ENV.blocking_lock();
         env_isolated(
             &[
                 ("KMS_KEY_ID", Some("k")),

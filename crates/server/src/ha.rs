@@ -265,10 +265,14 @@ pub async fn attach(state: &Shared, db: Option<&Arc<Database>>) {
 /// this function records WHAT they decided in the durable recovery journal
 /// with the deterministic §6 vocabulary, so a post-mortem can see one action
 /// per order.
+/// `accounting` is the report the ledger recovery actually produced. It is
+/// evidence, not decoration: `/ready` may only claim READY when the durable
+/// state was provably rebuilt (see the gate at the end of this function).
 pub async fn register_and_recover(
     state: &Shared,
     version: &str,
     ambiguous_intents: &[String],
+    accounting: &bot_core::accounting::AccountingRecoveryReport,
 ) -> WorkerState {
     let ha = state.ha();
     let host = hostname();
@@ -364,7 +368,16 @@ pub async fn register_and_recover(
 
     // 4. Cursors: nothing to replay at startup, but the journal records the
     //    durable positions the worker resumed from.
-    let cursors = ha.store().await.cursors().await.unwrap_or_default();
+    // A cursor read that FAILED is not "no cursors": the feed resume positions
+    // are unknown, so the worker must not claim it resumed cleanly.
+    let cursor_read = ha.store().await.cursors().await;
+    let cursors = match &cursor_read {
+        Ok(c) => c.clone(),
+        Err(e) => {
+            warn!(error = %e, "feed cursors could not be read — resume positions are unknown");
+            Vec::new()
+        }
+    };
     for c in &cursors {
         ha_metrics::set_cursor(c.feed, c.lag_secs(Utc::now()), c.position);
     }
@@ -375,22 +388,92 @@ pub async fn register_and_recover(
         scope: "cursors".into(),
         subject: String::new(),
         action: OrderRecoveryAction::NoAction,
-        detail: format!("resumed {} durable feed cursors", cursors.len()),
+        detail: match &cursor_read {
+            Ok(_) => format!("resumed {} durable feed cursors", cursors.len()),
+            Err(e) => format!("feed cursors UNREADABLE: {e} — resume positions unknown"),
+        },
         ts: Utc::now(),
     })
     .await;
 
-    ha.set_recovery_complete(true).await;
+    // ---- the readiness gate -------------------------------------------
+    // Recovery is COMPLETE only when the durable state was provably rebuilt.
+    // Marking it complete unconditionally (the previous behaviour) let a
+    // worker serve traffic while its accounting journal was unreadable, its
+    // ledger had unexplained gaps, or the operator's kill switches were
+    // unknown — the deployment then refused every entry anyway, but /ready
+    // said READY, so the failure was invisible to the operator and to a
+    // rolling deploy.
+    let switch_journal_degraded = state.global_risk().switch_journal_degraded();
+    let portfolio_ready = state.global_risk().portfolio_ready().await;
+    let pending = state.ledger().pending_count().await;
+    let accounting_clean =
+        accounting.journal_available && accounting.invalid_events == 0 && pending == 0;
+    let mut blockers: Vec<String> = Vec::new();
+    if !accounting.journal_available {
+        blockers.push("accounting journal unavailable".into());
+    }
+    if accounting.invalid_events > 0 {
+        blockers.push(format!(
+            "{} journal events failed validation/replay",
+            accounting.invalid_events
+        ));
+    }
+    if pending > 0 {
+        blockers.push(format!("{pending} accounting events still pending"));
+    }
+    if !accounting.gaps.is_empty() {
+        blockers.push(format!(
+            "{} open positions have no ledger history",
+            accounting.gaps.len()
+        ));
+    }
+    if switch_journal_degraded {
+        blockers.push("kill-switch journal unreadable (runtime switches unknown)".into());
+    }
+    if let Err(e) = &cursor_read {
+        blockers.push(format!("feed cursors unreadable: {e}"));
+    }
+    if !portfolio_ready && blockers.is_empty() {
+        blockers.push("deployment portfolio view is not trustworthy".into());
+    }
+    // Surface the two safety dependencies by name so /ready explains WHY.
+    ha.set_dependency("accounting", accounting_clean && accounting.gaps.is_empty())
+        .await;
+    ha.set_dependency("kill_switch_journal", !switch_journal_degraded)
+        .await;
+    ha.set_dependency("feed_cursors", cursor_read.is_ok()).await;
+
+    let proven = blockers.is_empty();
+    ha.set_recovery_complete(proven).await;
     let summary = format!(
-        "order_actions={actions} cursors={} open_positions={}",
+        "order_actions={actions} cursors={} open_positions={} recovery_proven={proven}",
         cursors.len(),
         book.open_count()
     );
-    ha_audit::recovery_completed(&state.events, ha.worker_id(), &summary);
-    let _ = ha.set_state(WorkerState::Ready, "recovery complete").await;
+    if proven {
+        ha_audit::recovery_completed(&state.events, ha.worker_id(), &summary);
+        let _ = ha.set_state(WorkerState::Ready, "recovery complete").await;
+        ha.refresh_readiness().await;
+        info!(%summary, "HA recovery complete");
+        return WorkerState::Ready;
+    }
+    let detail = blockers.join("; ");
+    ha.record_recovery(RecoveryRecord {
+        worker_id: ha.worker_id().to_string(),
+        generation,
+        trigger: "startup".into(),
+        scope: "ledger".into(),
+        subject: String::new(),
+        action: OrderRecoveryAction::HoldAmbiguous,
+        detail: format!("recovery not proven: {detail}"),
+        ts: Utc::now(),
+    })
+    .await;
+    let _ = ha.set_state(WorkerState::RecoveryRequired, &detail).await;
     ha.refresh_readiness().await;
-    info!(%summary, "HA recovery complete");
-    WorkerState::Ready
+    warn!(%summary, %detail, "HA recovery NOT proven — worker is not ready");
+    WorkerState::RecoveryRequired
 }
 
 /// Heartbeat + stale-worker survey + readiness refresh.
@@ -556,4 +639,109 @@ fn hostname() -> String {
         .ok()
         .filter(|h| !h.trim().is_empty())
         .unwrap_or_else(|| "unknown".into())
+}
+
+/// `/ready` may only claim READY when the durable state was provably rebuilt.
+/// These tests pin the gate: an unreadable journal, an unexplained gap or an
+/// unknown kill-switch state must leave the worker NOT READY, with the reason
+/// visible to the operator.
+#[cfg(test)]
+mod readiness_gate_tests {
+    use super::*;
+    use bot_core::accounting::AccountingRecoveryReport;
+    use bot_core::config::AppConfig;
+    use bot_core::state::AppState;
+
+    fn clean_report() -> AccountingRecoveryReport {
+        AccountingRecoveryReport {
+            journal_available: true,
+            ..Default::default()
+        }
+    }
+
+    fn state() -> Shared {
+        AppState::new(AppConfig::from_defaults())
+    }
+
+    #[tokio::test]
+    async fn a_clean_recovery_reports_ready() {
+        let state = state();
+        let got = register_and_recover(&state, "test", &[], &clean_report()).await;
+        assert_eq!(got, WorkerState::Ready);
+        assert!(state.ha().recovery_complete().await);
+        let readiness = state.ha().readiness().await;
+        assert!(readiness.ready, "{}", readiness.detail());
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_accounting_journal_is_not_ready() {
+        let state = state();
+        let report = AccountingRecoveryReport {
+            journal_available: false,
+            ..clean_report()
+        };
+        let got = register_and_recover(&state, "test", &[], &report).await;
+        assert_eq!(got, WorkerState::RecoveryRequired);
+        assert!(!state.ha().recovery_complete().await);
+        let readiness = state.ha().readiness().await;
+        assert!(!readiness.ready);
+        assert!(
+            readiness.detail().contains("accounting"),
+            "{}",
+            readiness.detail()
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unexplained_position_gap_is_not_ready() {
+        let state = state();
+        let report = AccountingRecoveryReport {
+            gaps: vec!["position-without-history".into()],
+            ..clean_report()
+        };
+        let got = register_and_recover(&state, "test", &[], &report).await;
+        assert_eq!(got, WorkerState::RecoveryRequired);
+        assert!(!state.ha().readiness().await.ready);
+    }
+
+    #[tokio::test]
+    async fn invalid_journal_events_are_not_ready() {
+        let state = state();
+        let report = AccountingRecoveryReport {
+            invalid_events: 2,
+            ..clean_report()
+        };
+        let got = register_and_recover(&state, "test", &[], &report).await;
+        assert_eq!(got, WorkerState::RecoveryRequired);
+        assert!(!state.ha().readiness().await.ready);
+    }
+
+    /// The operator's emergency stop lives in the kill-switch journal. If it
+    /// cannot be read, the worker must not advertise itself as ready.
+    #[tokio::test]
+    async fn an_unreadable_kill_switch_journal_is_not_ready() {
+        let state = state();
+        let store = Arc::new(bot_core::global_risk::MemoryRiskStore::default());
+        state.global_risk().attach_store(store.clone()).await;
+        store.set_unavailable(true);
+        state.global_risk().restore().await;
+        assert!(state.global_risk().switch_journal_degraded());
+
+        let got = register_and_recover(&state, "test", &[], &clean_report()).await;
+        assert_eq!(got, WorkerState::RecoveryRequired);
+        let readiness = state.ha().readiness().await;
+        assert!(!readiness.ready);
+        assert!(
+            readiness.detail().contains("kill_switch_journal"),
+            "{}",
+            readiness.detail()
+        );
+
+        // Journal readable again: a fresh recovery clears the gate.
+        store.set_unavailable(false);
+        state.global_risk().restore().await;
+        let got = register_and_recover(&state, "test", &[], &clean_report()).await;
+        assert_eq!(got, WorkerState::Ready);
+        assert!(state.ha().readiness().await.ready);
+    }
 }

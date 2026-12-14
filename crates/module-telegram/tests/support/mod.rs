@@ -30,6 +30,10 @@ pub struct SentMessage {
     pub text: String,
     /// `parse_mode` form field, when the client sent one.
     pub parse_mode: Option<String>,
+    /// `reply_markup` form field (inline keyboard JSON), when the client sent
+    /// one. Captured so a test can tap a REAL button payload off the wire
+    /// instead of re-encoding one itself.
+    pub reply_markup: Option<String>,
 }
 
 impl SentMessage {
@@ -140,6 +144,45 @@ impl FakeTelegram {
         inner
             .updates
             .push(serde_json::to_value(update).expect("serialize update"));
+    }
+
+    /// Queue a callback-query update (an inline-button tap).
+    pub fn push_callback(&self, update_id: i64, chat_id: i64, user_id: i64, data: &str) {
+        let update = Update {
+            update_id,
+            message: None,
+            callback_query: Some(module_telegram::api::CallbackQuery {
+                id: format!("cb{update_id}"),
+                from: Some(User {
+                    id: user_id,
+                    is_bot: Some(false),
+                    first_name: Some("tapper".into()),
+                    username: None,
+                }),
+                data: Some(data.to_string()),
+                message: Some(Message {
+                    message_id: update_id,
+                    from: None,
+                    chat: Chat {
+                        id: chat_id,
+                        r#type: Some("private".into()),
+                        title: None,
+                        username: None,
+                    },
+                    date: Some(1_700_000_000),
+                    text: Some("card".into()),
+                }),
+            }),
+        };
+        self.push_update(update);
+    }
+
+    /// Every inline keyboard sent so far, in order.
+    pub fn keyboards(&self) -> Vec<String> {
+        self.sent()
+            .into_iter()
+            .filter_map(|m| m.reply_markup)
+            .collect()
     }
 
     /// Every message sent so far, in order.
@@ -288,10 +331,15 @@ fn respond(head: &str, body: &str, inner: &Arc<Mutex<Inner>>) -> String {
                 .iter()
                 .find(|(k, _)| k == "parse_mode")
                 .map(|(_, v)| v.clone());
+            let reply_markup = fields
+                .iter()
+                .find(|(k, _)| k == "reply_markup")
+                .map(|(_, v)| v.clone());
             guard.sent.push(SentMessage {
                 chat_id,
                 text,
                 parse_mode,
+                reply_markup,
             });
             serde_json::json!({ "ok": true, "result": { "message_id": 1 } }).to_string()
         }
@@ -492,6 +540,80 @@ impl Bot {
         }
     }
 
+    /// Start a bot with the account menus wired (Part A batch 19).
+    ///
+    /// The menu context is chat-scoped: only `CHAT` and `CHAT_B` resolve to
+    /// `ORG`. Every other chat is unlinked, so a harness can prove that an
+    /// unlinked chat reads no tenant data.
+    pub async fn start_with_menus() -> Self {
+        let fake = FakeTelegram::start().await;
+        let state = test_state();
+        configure_telegram(&state).await;
+        state
+            .update_config(|cfg| {
+                cfg.telegram.panel_enabled = true;
+                cfg.telegram.callback_ttl_secs = 120;
+                cfg.telegram.callback_rate_limit_per_min = 120;
+            })
+            .await;
+        let port = std::sync::Arc::new(FakeTradePort::new());
+        let stores = TradeStores::in_memory();
+        let console = console_with_stores(
+            &state,
+            std::sync::Arc::clone(&port),
+            stores.clone(),
+            &[
+                (CHAT, ChatLink::trading(ORG, LINKED_USER)),
+                (CHAT_B, ChatLink::trading(ORG, LINKED_USER)),
+            ],
+        )
+        .await;
+
+        let shutdown = bot_core::lifecycle::Shutdown::new();
+        state.attach_shutdown(std::sync::Arc::clone(&shutdown));
+
+        let api = module_telegram::api::TelegramApi::new("test-token-not-real")
+            .expect("api client")
+            .with_base_url(fake.base_url());
+        let menu_ctx = Arc::new(LinkedMenuContext {
+            port: std::sync::Arc::clone(&port),
+        });
+        let bot = TelegramBot::from_api(state.clone(), api, None)
+            .with_trade_console(std::sync::Arc::clone(&console))
+            .with_menu_context(menu_ctx);
+        let task = tokio::spawn(async move {
+            let _ = bot.run().await;
+        });
+
+        Self {
+            fake,
+            state,
+            port,
+            console: Some(console),
+            stores,
+            update: AtomicI64::new(1),
+            shutdown,
+            task: Some(task),
+        }
+    }
+
+    /// Queue one callback tap and wait for the resulting message text.
+    pub async fn tap(&self, chat_id: i64, user_id: i64, data: &str) -> String {
+        let before = self.fake.sent().len();
+        let update_id = self.update.fetch_add(1, Ordering::SeqCst);
+        self.fake.push_callback(update_id, chat_id, user_id, data);
+        let texts = self
+            .fake
+            .wait_for_count(before + 1, std::time::Duration::from_secs(10))
+            .await;
+        texts.last().cloned().unwrap_or_default()
+    }
+
+    /// The most recent keyboard the bot put on the wire.
+    pub fn last_keyboard(&self) -> String {
+        self.fake.keyboards().pop().expect("a keyboard on the wire")
+    }
+
     /// Queue one command message without waiting for a reply.
     pub fn send(&self, chat_id: i64, user_id: i64, text: &str) {
         let update_id = self.update.fetch_add(1, Ordering::SeqCst);
@@ -548,5 +670,30 @@ impl Bot {
         if let Some(task) = self.task.take() {
             let _ = tokio::time::timeout(std::time::Duration::from_secs(5), task).await;
         }
+    }
+}
+
+/// A [`module_telegram::ux::MenuContext`] that links only the harness chats.
+///
+/// It resolves the organization from the same chat links the console uses, so
+/// an unlinked chat gets `None` and every menu refuses — the tenant boundary
+/// is exercised, not bypassed.
+pub struct LinkedMenuContext {
+    /// The port the menus read from.
+    pub port: Arc<FakeTradePort>,
+}
+
+#[async_trait::async_trait]
+impl module_telegram::ux::MenuContext for LinkedMenuContext {
+    async fn organization(&self, chat_id: i64, user_id: i64) -> Option<String> {
+        if (chat_id == CHAT || chat_id == CHAT_B) && user_id == LINKED_USER {
+            Some(ORG.to_string())
+        } else {
+            None
+        }
+    }
+
+    fn port(&self) -> Arc<dyn module_telegram::trade_port::TradeCommandPort> {
+        Arc::clone(&self.port) as Arc<dyn module_telegram::trade_port::TradeCommandPort>
     }
 }

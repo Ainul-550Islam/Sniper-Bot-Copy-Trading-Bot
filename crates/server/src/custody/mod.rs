@@ -44,10 +44,6 @@ pub use sign_boundary::CustodySignBoundary;
 pub use sign_request::{CustodySignRequest, InvalidSignRequest};
 pub use sign_response::{CustodySignResponse, RefusalReason};
 
-/// Process-wide lock for tests that touch environment variables.
-/// Custody env tests live in several modules of this one test binary;
-/// a single shared lock keeps them from racing each other.
-#[cfg(test)]
-pub mod test_support {
-    pub static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-}
+// Test env serialization now lives in `crate::test_env::PROCESS_ENV` (batch 15):
+// one lock for the whole binary, held for a test's whole body, shared with the
+// billing family so the `network_policy` canary cannot race custody tests.

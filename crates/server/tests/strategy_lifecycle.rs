@@ -231,6 +231,16 @@ async fn strategy_lifecycle_and_backtest_reach_a_labelled_result() {
         eprintln!("NOT_RUN: strategy lifecycle — POSTGRES_URL missing");
         return;
     };
+    // `BacktestWorker::run_once` claims the DEPLOYMENT-wide queue, so a queued
+    // row left by an earlier run of this suite (or another suite sharing the
+    // disposable database) would be claimed here too and the exact-count
+    // assertion below would be a statement about whatever ran before. Retire
+    // the pre-existing queued rows first — nothing is deleted, and the runs
+    // this test creates are the only ones left to claim.
+    sqlx::query("UPDATE backtest_runs SET status = 'cancelled' WHERE status = 'queued'")
+        .execute(db.pool())
+        .await
+        .expect("retire pre-existing queued backtest runs");
     let saas = Arc::new(
         SaasStore::with_database(Some(db.clone()))
             .await

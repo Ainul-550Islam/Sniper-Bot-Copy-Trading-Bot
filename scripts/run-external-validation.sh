@@ -105,7 +105,7 @@ run_billing() {
         detail="all-safe mode — live billing not executed (would require real provider call with LIVE_BILLING=1)"
       else
         # Attempt real check via cargo test (ignored) — hermetic will still be NOT_RUN
-        if cargo test --test live_billing_contract -- --ignored --nocapture 2>&1 | redact | head -n 20; then
+        if cargo test --test live_billing_contract -- --nocapture 2>&1 | redact | head -n 20; then
           status="NOT_RUN"
           detail="live billing harness executed (check evidence for PASS/FAIL/EXTERNAL_REQUIRED)"
         else
@@ -116,7 +116,7 @@ run_billing() {
     fi
   fi
   print_status "billing" "$provider" "$status" "$detail" "$gap"
-  save_evidence "billing" "$gap" "$provider" "${ENVIRONMENT:-test}" "LIVE_BILLING=1 cargo test --test live_billing_contract -- --ignored" "$status" '{"checkout_created":null,"signature_verified":null}' "$provider ref" >/dev/null
+  save_evidence "billing" "$gap" "$provider" "${ENVIRONMENT:-test}" "LIVE_BILLING=1 cargo test --test live_billing_contract" "$status" '{"checkout_created":null,"signature_verified":null}' "$provider ref" >/dev/null
   echo "PASS/FAIL/NOT_RUN/EXTERNAL_REQUIRED: $status" | redact
 }
 
@@ -134,7 +134,7 @@ run_custody() {
         status="NOT_RUN"
         detail="all-safe mode — live custody not executed (no private key extraction, remote sign requires LIVE_CUSTODY=1 + real backend)"
       else
-        if cargo test --test live_custody_contract -- --ignored --nocapture 2>&1 | redact | head -n 20; then
+        if cargo test --test live_custody_contract -- --nocapture 2>&1 | redact | head -n 20; then
           status="NOT_RUN"
           detail="live custody harness executed"
         else
@@ -145,7 +145,7 @@ run_custody() {
     fi
   fi
   print_status "custody" "$provider" "$status" "$detail" "$gap"
-  save_evidence "custody" "$gap" "$provider" "${ENVIRONMENT:-test}" "LIVE_CUSTODY=1 cargo test --test live_custody_contract -- --ignored" "$status" '{"sign_available":null}' "$provider ref" >/dev/null
+  save_evidence "custody" "$gap" "$provider" "${ENVIRONMENT:-test}" "LIVE_CUSTODY=1 cargo test --test live_custody_contract" "$status" '{"sign_available":null}' "$provider ref" >/dev/null
   echo "PASS/FAIL/NOT_RUN/EXTERNAL_REQUIRED: $status" | redact
 }
 

@@ -240,8 +240,6 @@ pub fn health_state_for_error(err: &bot_core::custody::CustodyProviderError) -> 
 mod tests {
     use super::*;
 
-    use crate::custody::test_support::ENV_LOCK;
-
     fn with_env<F: FnOnce() -> T, T>(vars: &[(&str, Option<&str>)], f: F) -> T {
         struct EnvGuard(Vec<String>);
         impl Drop for EnvGuard {
@@ -278,7 +276,7 @@ mod tests {
 
     #[test]
     fn default_is_local_and_not_live() {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = crate::test_env::PROCESS_ENV.blocking_lock();
         with_env(
             &[
                 ("CUSTODY_PROVIDER", None),
@@ -304,7 +302,7 @@ mod tests {
 
     #[test]
     fn vault_selected_without_references_is_missing_references() {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = crate::test_env::PROCESS_ENV.blocking_lock();
         with_env(
             &[
                 ("CUSTODY_PROVIDER", Some("vault")),
@@ -326,7 +324,7 @@ mod tests {
 
     #[test]
     fn vault_selected_with_references_is_configured() {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = crate::test_env::PROCESS_ENV.blocking_lock();
         with_env(
             &[
                 ("CUSTODY_PROVIDER", Some("vault")),
@@ -362,7 +360,7 @@ mod tests {
 
     #[test]
     fn unknown_provider_falls_back_to_local_fail_closed() {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = crate::test_env::PROCESS_ENV.blocking_lock();
         with_env(
             &[
                 ("CUSTODY_PROVIDER", Some("telepathy")),
@@ -377,7 +375,7 @@ mod tests {
 
     #[test]
     fn registry_registers_exactly_the_active_provider() {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = crate::test_env::PROCESS_ENV.blocking_lock();
         with_env(
             &[
                 ("CUSTODY_PROVIDER", Some("kms")),

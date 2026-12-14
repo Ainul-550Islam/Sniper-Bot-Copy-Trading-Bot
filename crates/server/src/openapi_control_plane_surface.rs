@@ -156,6 +156,44 @@ pub fn control_plane_surface_paths() -> Value {
                 }
             }
         },
+        "/api/saas/platform-revenue": {
+            "get": {
+                "tags": ["billing"],
+                "operationId": "saas.platformRevenueTotals",
+                "description": "Platform-operator read of REALIZED revenue totals per surface for one tenant, mode and quote asset. Operator (platform-scope) only; a tenant session is refused. Amounts are integer micros rendered as strings; paper rows are labelled by mode and never presented as live money.",
+                "parameters": [
+                    { "name": "organization_id", "in": "query", "required": true, "schema": { "type": "string", "format": "uuid" } },
+                    { "name": "mode", "in": "query", "required": true, "schema": { "type": "string", "enum": ["paper", "simulate", "live"] } },
+                    { "name": "asset", "in": "query", "required": true, "schema": { "type": "string" } }
+                ],
+                "responses": {
+                    "200": { "description": "Per-surface realized totals (fee_micros as a string, row counts).", "content": { "application/json": { "schema": { "type": "object" } } } },
+                    "400": { "description": "Missing/invalid organization, mode or asset." },
+                    "401": { "$ref": "#/components/responses/Unauthorized" },
+                    "403": { "$ref": "#/components/responses/Forbidden" },
+                    "503": { "description": "No database attached or storage error." }
+                }
+            }
+        },
+        "/api/saas/platform-revenue/export": {
+            "get": {
+                "tags": ["exports"],
+                "operationId": "saas.platformRevenueExport",
+                "description": "Platform-operator CSV of realized revenue rows for one tenant and mode. Bounded by [platform_revenue].csv_max_rows (0 refuses the export); the applied limit and whether it was clamped are returned as x-revenue-row-limit / x-revenue-limit-clamped headers. CSV fields are quoted and spreadsheet-formula prefixes are defanged.",
+                "parameters": [
+                    { "name": "organization_id", "in": "query", "required": true, "schema": { "type": "string", "format": "uuid" } },
+                    { "name": "mode", "in": "query", "required": true, "schema": { "type": "string", "enum": ["paper", "simulate", "live"] } },
+                    { "name": "limit", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1 } }
+                ],
+                "responses": {
+                    "200": { "description": "CSV document (text/csv).", "content": { "text/csv": { "schema": { "type": "string" } } } },
+                    "400": { "description": "Missing/invalid organization or mode, non-positive limit, or export disabled (csv_max_rows = 0)." },
+                    "401": { "$ref": "#/components/responses/Unauthorized" },
+                    "403": { "$ref": "#/components/responses/Forbidden" },
+                    "503": { "description": "No database attached or storage error." }
+                }
+            }
+        },
         "/api/saas/billing/reconcile/{id}": {
             "get": {
                 "tags": ["billing"],
@@ -541,12 +579,116 @@ pub fn control_plane_surface_paths() -> Value {
             "post": {
                 "tags": ["tenant"],
                 "operationId": "tenant.copyControls",
-                "description": "Copy-trading control actions (start/stop/pause). Refusals use stable error kinds.",
-                "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object" } } } },
+                "description": "Copy-trading control actions (start/stop/pause). Refusals use stable error kinds. Tenant-level enablement of your own organization (runtime lifecycle stays runtime-owned and fenced). Supply an idempotency token to make a retry safe: the first request claims (organization, module, token) in tenant_module_control_idempotency (0090) and records its outcome; a retry replays that outcome without writing again. Every response carries an authoritative READ-BACK (control_result.read_back) rather than an echo of the intent.",
+                "parameters": [
+                    { "name": "Idempotency-Key", "in": "header", "required": false, "description": "1-128 visible ASCII characters, no spaces or control characters. Wins over the body's idempotency_key. A malformed token is refused with 400, never ignored.", "schema": { "type": "string", "minLength": 1, "maxLength": 128 } }
+                ],
+                "requestBody": { "required": true, "content": { "application/json": { "schema": {
+                    "type": "object",
+                    "required": ["action"],
+                    "properties": {
+                        "action": { "type": "string", "enum": ["enable", "disable"] },
+                        "reason": { "type": "string", "maxLength": 280, "description": "Required in practice for a disable; refused on an enable unless empty." },
+                        "idempotency_key": { "type": "string", "minLength": 1, "maxLength": 128, "description": "Body alternative to the Idempotency-Key header." }
+                    }
+                } } } },
                 "responses": {
-                    "200": { "description": "The action outcome.", "content": { "application/json": { "schema": { "type": "object" } } } },
+                    "200": { "description": "The module status plus control_result. `applied` says the write committed; `confirmed` says the authoritative read-back agreed with the intent; `idempotency.replayed` says this response is a replay of an earlier action and nothing was written.", "content": { "application/json": { "schema": {
+                        "type": "object",
+                        "required": ["organization_id", "module", "effective_state", "control_result"],
+                        "properties": {
+                            "organization_id": { "type": "string", "format": "uuid" },
+                            "module": { "type": "string" },
+                            "effective_state": { "type": "string", "enum": ["enabled", "disabled", "unknown"] },
+                            "tenant_override": { "type": ["object", "null"] },
+                            "control_state_error": { "type": ["string", "null"] },
+                            "controls": { "type": "object" },
+                            "control_result": {
+                                "type": "object",
+                                "required": ["action", "applied"],
+                                "properties": {
+                                    "action": { "type": "string", "enum": ["enable", "disable"] },
+                                    "applied": { "type": ["boolean", "null"], "description": "null means the outcome is UNCERTAIN (GAP 124), never false-by-assumption." },
+                                    "confirmed": { "type": "boolean", "description": "The authoritative read-back matched the requested outcome." },
+                                    "reason": { "type": "string" },
+                                    "version": { "type": "integer", "format": "int64" },
+                                    "updated_at": { "type": "string", "format": "date-time" },
+                                    "updated_by": { "type": "string" },
+                                    "detail": { "type": "string" },
+                                    "read_back": {
+                                        "type": "object",
+                                        "required": ["verified", "state", "source"],
+                                        "properties": {
+                                            "verified": { "type": "boolean" },
+                                            "state": { "type": "string", "enum": ["enabled", "disabled", "unknown"] },
+                                            "version": { "type": ["integer", "null"], "format": "int64" },
+                                            "source": { "type": "string", "enum": ["authoritative"] },
+                                            "error": { "type": ["string", "null"] }
+                                        }
+                                    },
+                                    "idempotency": {
+                                        "type": "object",
+                                        "properties": {
+                                            "token": { "type": ["string", "null"] },
+                                            "replayed": { "type": "boolean" },
+                                            "durable": { "type": "boolean", "description": "false means no database is attached: the token is process-local and does not survive a restart or reach another replica." },
+                                            "recorded": { "type": "boolean", "description": "Present and false only when the action applied but its outcome could not be recorded for replay." }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } } } },
+                    "400": { "description": "Unknown or missing action, oversized reason, or invalid_idempotency_token." },
                     "401": { "$ref": "#/components/responses/Unauthorized" },
-                    "403": { "$ref": "#/components/responses/Forbidden" }
+                    "403": { "$ref": "#/components/responses/Forbidden" },
+                    "409": { "description": "idempotency_token_reused (same token, different action), idempotency_action_in_flight (outcome not yet known; retry the same request), or module_control_state_changed (the write committed but the authoritative read-back differs)." },
+                    "503": { "description": "module_control_store_unavailable. `applied: false` for a definitive rejection; `applied: null` and outcome `uncertain` when the commit outcome is unprovable (GAP 124)." }
+                }
+            }
+        },
+        "/api/tenant/copy/discovery": {
+            "get": {
+                "tags": ["tenant"],
+                "operationId": "tenant.listCopyDiscovery",
+                "description": "Ranked PUBLIC realized-PnL leader scorecards (leader_stats, 0085). Read-only proposals; an empty list means no scored leaders yet, never an invented ranking. The refresh/observer that writes these rows is separate.",
+                "parameters": [
+                    { "name": "window", "in": "query", "required": false, "schema": { "type": "string", "enum": ["7d", "30d", "90d", "all"], "default": "7d" } },
+                    { "name": "method_version", "in": "query", "required": false, "schema": { "type": "string" } },
+                    { "name": "limit", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "maximum": 1000 } }
+                ],
+                "responses": {
+                    "200": { "description": "Ranked scorecards.", "content": { "application/json": { "schema": { "type": "object", "required": ["organization_id", "window", "method_version", "count", "items", "source"], "properties": {
+                        "organization_id": { "type": "string", "format": "uuid" },
+                        "window": { "type": "string" },
+                        "method_version": { "type": "string" },
+                        "count": { "type": "integer" },
+                        "items": { "type": "array", "items": { "type": "object" } },
+                        "source": { "type": "string", "enum": ["leader_stats"] },
+                        "note": { "type": "string" }
+                    } } } } },
+                    "400": { "description": "Invalid window or limit." },
+                    "401": { "$ref": "#/components/responses/Unauthorized" },
+                    "503": { "description": "leader_stats store unavailable." }
+                }
+            }
+        },
+        "/api/tenant/copy/discovery/{leader}": {
+            "get": {
+                "tags": ["tenant"],
+                "operationId": "tenant.getCopyDiscoveryScorecard",
+                "description": "One public leader's persisted realized-PnL scorecard for a window + method version.",
+                "parameters": [
+                    { "name": "leader", "in": "path", "required": true, "schema": { "type": "string" } },
+                    { "name": "window", "in": "query", "required": false, "schema": { "type": "string", "enum": ["7d", "30d", "90d", "all"], "default": "7d" } },
+                    { "name": "method_version", "in": "query", "required": false, "schema": { "type": "string" } }
+                ],
+                "responses": {
+                    "200": { "description": "The scorecard.", "content": { "application/json": { "schema": { "type": "object", "required": ["scorecard"], "properties": { "scorecard": { "type": "object" } } } } } },
+                    "400": { "description": "Invalid window." },
+                    "401": { "$ref": "#/components/responses/Unauthorized" },
+                    "404": { "description": "No scorecard for this leader/window/method." },
+                    "503": { "description": "leader_stats store unavailable." }
                 }
             }
         },
@@ -1172,12 +1314,71 @@ pub fn control_plane_surface_paths() -> Value {
             "post": {
                 "tags": ["tenant"],
                 "operationId": "tenant.polymarketControls",
-                "description": "Polymarket module control actions.",
-                "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object" } } } },
+                "description": "Polymarket module control actions. Tenant-level enablement of your own organization (runtime lifecycle stays runtime-owned and fenced). Supply an idempotency token to make a retry safe: the first request claims (organization, module, token) in tenant_module_control_idempotency (0090) and records its outcome; a retry replays that outcome without writing again. Every response carries an authoritative READ-BACK (control_result.read_back) rather than an echo of the intent.",
+                "parameters": [
+                    { "name": "Idempotency-Key", "in": "header", "required": false, "description": "1-128 visible ASCII characters, no spaces or control characters. Wins over the body's idempotency_key. A malformed token is refused with 400, never ignored.", "schema": { "type": "string", "minLength": 1, "maxLength": 128 } }
+                ],
+                "requestBody": { "required": true, "content": { "application/json": { "schema": {
+                    "type": "object",
+                    "required": ["action"],
+                    "properties": {
+                        "action": { "type": "string", "enum": ["enable", "disable"] },
+                        "reason": { "type": "string", "maxLength": 280, "description": "Required in practice for a disable; refused on an enable unless empty." },
+                        "idempotency_key": { "type": "string", "minLength": 1, "maxLength": 128, "description": "Body alternative to the Idempotency-Key header." }
+                    }
+                } } } },
                 "responses": {
-                    "200": { "description": "The action outcome.", "content": { "application/json": { "schema": { "type": "object" } } } },
+                    "200": { "description": "The module status plus control_result. `applied` says the write committed; `confirmed` says the authoritative read-back agreed with the intent; `idempotency.replayed` says this response is a replay of an earlier action and nothing was written.", "content": { "application/json": { "schema": {
+                        "type": "object",
+                        "required": ["organization_id", "module", "effective_state", "control_result"],
+                        "properties": {
+                            "organization_id": { "type": "string", "format": "uuid" },
+                            "module": { "type": "string" },
+                            "effective_state": { "type": "string", "enum": ["enabled", "disabled", "unknown"] },
+                            "tenant_override": { "type": ["object", "null"] },
+                            "control_state_error": { "type": ["string", "null"] },
+                            "controls": { "type": "object" },
+                            "control_result": {
+                                "type": "object",
+                                "required": ["action", "applied"],
+                                "properties": {
+                                    "action": { "type": "string", "enum": ["enable", "disable"] },
+                                    "applied": { "type": ["boolean", "null"], "description": "null means the outcome is UNCERTAIN (GAP 124), never false-by-assumption." },
+                                    "confirmed": { "type": "boolean", "description": "The authoritative read-back matched the requested outcome." },
+                                    "reason": { "type": "string" },
+                                    "version": { "type": "integer", "format": "int64" },
+                                    "updated_at": { "type": "string", "format": "date-time" },
+                                    "updated_by": { "type": "string" },
+                                    "detail": { "type": "string" },
+                                    "read_back": {
+                                        "type": "object",
+                                        "required": ["verified", "state", "source"],
+                                        "properties": {
+                                            "verified": { "type": "boolean" },
+                                            "state": { "type": "string", "enum": ["enabled", "disabled", "unknown"] },
+                                            "version": { "type": ["integer", "null"], "format": "int64" },
+                                            "source": { "type": "string", "enum": ["authoritative"] },
+                                            "error": { "type": ["string", "null"] }
+                                        }
+                                    },
+                                    "idempotency": {
+                                        "type": "object",
+                                        "properties": {
+                                            "token": { "type": ["string", "null"] },
+                                            "replayed": { "type": "boolean" },
+                                            "durable": { "type": "boolean", "description": "false means no database is attached: the token is process-local and does not survive a restart or reach another replica." },
+                                            "recorded": { "type": "boolean", "description": "Present and false only when the action applied but its outcome could not be recorded for replay." }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } } } },
+                    "400": { "description": "Unknown or missing action, oversized reason, or invalid_idempotency_token." },
                     "401": { "$ref": "#/components/responses/Unauthorized" },
-                    "403": { "$ref": "#/components/responses/Forbidden" }
+                    "403": { "$ref": "#/components/responses/Forbidden" },
+                    "409": { "description": "idempotency_token_reused (same token, different action), idempotency_action_in_flight (outcome not yet known; retry the same request), or module_control_state_changed (the write committed but the authoritative read-back differs)." },
+                    "503": { "description": "module_control_store_unavailable. `applied: false` for a definitive rejection; `applied: null` and outcome `uncertain` when the commit outcome is unprovable (GAP 124)." }
                 }
             }
         },
@@ -1337,12 +1538,71 @@ pub fn control_plane_surface_paths() -> Value {
             "post": {
                 "tags": ["tenant"],
                 "operationId": "tenant.sniperControls",
-                "description": "Sniper module control actions.",
-                "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object" } } } },
+                "description": "Sniper module control actions. Tenant-level enablement of your own organization (runtime lifecycle stays runtime-owned and fenced). Supply an idempotency token to make a retry safe: the first request claims (organization, module, token) in tenant_module_control_idempotency (0090) and records its outcome; a retry replays that outcome without writing again. Every response carries an authoritative READ-BACK (control_result.read_back) rather than an echo of the intent.",
+                "parameters": [
+                    { "name": "Idempotency-Key", "in": "header", "required": false, "description": "1-128 visible ASCII characters, no spaces or control characters. Wins over the body's idempotency_key. A malformed token is refused with 400, never ignored.", "schema": { "type": "string", "minLength": 1, "maxLength": 128 } }
+                ],
+                "requestBody": { "required": true, "content": { "application/json": { "schema": {
+                    "type": "object",
+                    "required": ["action"],
+                    "properties": {
+                        "action": { "type": "string", "enum": ["enable", "disable"] },
+                        "reason": { "type": "string", "maxLength": 280, "description": "Required in practice for a disable; refused on an enable unless empty." },
+                        "idempotency_key": { "type": "string", "minLength": 1, "maxLength": 128, "description": "Body alternative to the Idempotency-Key header." }
+                    }
+                } } } },
                 "responses": {
-                    "200": { "description": "The action outcome.", "content": { "application/json": { "schema": { "type": "object" } } } },
+                    "200": { "description": "The module status plus control_result. `applied` says the write committed; `confirmed` says the authoritative read-back agreed with the intent; `idempotency.replayed` says this response is a replay of an earlier action and nothing was written.", "content": { "application/json": { "schema": {
+                        "type": "object",
+                        "required": ["organization_id", "module", "effective_state", "control_result"],
+                        "properties": {
+                            "organization_id": { "type": "string", "format": "uuid" },
+                            "module": { "type": "string" },
+                            "effective_state": { "type": "string", "enum": ["enabled", "disabled", "unknown"] },
+                            "tenant_override": { "type": ["object", "null"] },
+                            "control_state_error": { "type": ["string", "null"] },
+                            "controls": { "type": "object" },
+                            "control_result": {
+                                "type": "object",
+                                "required": ["action", "applied"],
+                                "properties": {
+                                    "action": { "type": "string", "enum": ["enable", "disable"] },
+                                    "applied": { "type": ["boolean", "null"], "description": "null means the outcome is UNCERTAIN (GAP 124), never false-by-assumption." },
+                                    "confirmed": { "type": "boolean", "description": "The authoritative read-back matched the requested outcome." },
+                                    "reason": { "type": "string" },
+                                    "version": { "type": "integer", "format": "int64" },
+                                    "updated_at": { "type": "string", "format": "date-time" },
+                                    "updated_by": { "type": "string" },
+                                    "detail": { "type": "string" },
+                                    "read_back": {
+                                        "type": "object",
+                                        "required": ["verified", "state", "source"],
+                                        "properties": {
+                                            "verified": { "type": "boolean" },
+                                            "state": { "type": "string", "enum": ["enabled", "disabled", "unknown"] },
+                                            "version": { "type": ["integer", "null"], "format": "int64" },
+                                            "source": { "type": "string", "enum": ["authoritative"] },
+                                            "error": { "type": ["string", "null"] }
+                                        }
+                                    },
+                                    "idempotency": {
+                                        "type": "object",
+                                        "properties": {
+                                            "token": { "type": ["string", "null"] },
+                                            "replayed": { "type": "boolean" },
+                                            "durable": { "type": "boolean", "description": "false means no database is attached: the token is process-local and does not survive a restart or reach another replica." },
+                                            "recorded": { "type": "boolean", "description": "Present and false only when the action applied but its outcome could not be recorded for replay." }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } } } },
+                    "400": { "description": "Unknown or missing action, oversized reason, or invalid_idempotency_token." },
                     "401": { "$ref": "#/components/responses/Unauthorized" },
-                    "403": { "$ref": "#/components/responses/Forbidden" }
+                    "403": { "$ref": "#/components/responses/Forbidden" },
+                    "409": { "description": "idempotency_token_reused (same token, different action), idempotency_action_in_flight (outcome not yet known; retry the same request), or module_control_state_changed (the write committed but the authoritative read-back differs)." },
+                    "503": { "description": "module_control_store_unavailable. `applied: false` for a definitive rejection; `applied: null` and outcome `uncertain` when the commit outcome is unprovable (GAP 124)." }
                 }
             }
         },

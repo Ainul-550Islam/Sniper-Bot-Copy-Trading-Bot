@@ -29,6 +29,41 @@ it to make an alert go away.
 | **Tenant module pause** | one tenant, one module | `POST /api/tenant/{sniper\|copy\|polymarket}/controls` `{"action":"disable","reason":"…"}` | one customer's strategy is misbehaving |
 | **Deployment kill switch** | everything | `KILL_SWITCH=true` (config/env), or `POST /api/kill` | the deployment is wrong, not one tenant |
 
+**Make the pause retry-safe (A111).** Send an `Idempotency-Key` header (or
+`idempotency_key` in the body) with every control action:
+
+```
+curl -X POST "$API/api/tenant/sniper/controls" \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Idempotency-Key: incident-4711-pause-sniper" \
+  -H 'Content-Type: application/json' \
+  -d '{"action":"disable","reason":"incident 4711: bad signals"}'
+```
+
+The first request claims `(organization, module, token)` in
+`tenant_module_control_idempotency` (migration **0090**) and records the
+outcome it produced. Retrying the SAME request replays that outcome
+(`control_result.idempotency.replayed: true`) and writes nothing, so the
+audit trail shows one operator action, not five. Reusing the token for a
+DIFFERENT action is `409 idempotency_token_reused`; a request still running
+is `409 idempotency_action_in_flight` — retry it, do not assume an outcome.
+
+**Read the read-back, not just `applied`.** Every control response carries
+`control_result.read_back`, taken from the authoritative row AFTER the write:
+
+| Field | Meaning |
+|---|---|
+| `applied: true` | the write committed |
+| `confirmed: true` + `read_back.verified: true` | the authoritative state matches what you asked for |
+| `confirmed: false` + `read_back.error` | the write committed but could not be verified — read `GET /api/tenant/{module}/status` before acting |
+| `409 module_control_state_changed` | the write committed and something else changed the row immediately afterwards; re-read before retrying |
+| `503` + `applied: false` | definitively NOT applied; the previous state holds |
+| `503` + `applied: null` | outcome UNCERTAIN (GAP 124); reconcile before retrying |
+
+`control_result.idempotency.durable: false` means no database is attached:
+the token is process-local, so it neither survives a restart nor reaches
+another replica. Scale to one replica in that mode.
+
 Since migration **0036** the tenant pause is durable and shared across
 replicas; before it, a pause only bound the replica that received it. If
 you are operating a pre-0036 build, **scale to one replica first** or the

@@ -229,12 +229,14 @@ mod tests {
 
     #[test]
     fn config_is_off_without_endpoint() {
+        let _env = crate::test_env::PROCESS_ENV.blocking_lock();
         std::env::remove_var("GEYSER_ENDPOINT");
         assert!(GeyserIngestConfig::from_env().is_none());
     }
 
     #[test]
     fn config_parses_programs_and_commitment() {
+        let _env = crate::test_env::PROCESS_ENV.blocking_lock();
         std::env::set_var("GEYSER_ENDPOINT", "https://geyser.example.com:443");
         std::env::set_var("GEYSER_PROGRAMS", " progA , progB ,, ");
         std::env::set_var("GEYSER_COMMITMENT", "processed");

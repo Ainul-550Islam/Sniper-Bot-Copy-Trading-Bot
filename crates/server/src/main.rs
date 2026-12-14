@@ -65,6 +65,32 @@ pub mod staking {
     pub mod deployment_contract;
     pub mod validator_contract;
 }
+#[cfg(test)]
+pub(crate) mod test_env {
+    /// ONE lock for every test in this binary that reads or writes a
+    /// process-global environment variable (billing opt-ins, custody
+    /// credentials, live flags, provider keys, Geyser/public-base-URL config).
+    ///
+    /// `std::env` is process-wide, so two such tests running concurrently can
+    /// observe each other's writes. Batch 12 saw this as a
+    /// `paddle_handles_missing_url` flake; batch 13 guarded the billing family;
+    /// batch 15 unified the custody family onto the SAME lock, because the
+    /// `network_policy` canary clears `LIVE_CUSTODY`/`DEPLOYMENT_SMOKE_LIVE`/
+    /// `STAKING_E2E` too — two separate locks could not prevent that race.
+    ///
+    /// Held for the WHOLE test body, not just around the mutation (the older
+    /// `custody::test_support::ENV_LOCK` only covered the mutation, which let a
+    /// reader observe a neighbour's value mid-test). A tokio mutex lets an async
+    /// guard cross `.await` without tripping `clippy::await_holding_lock`; sync
+    /// tests use `blocking_lock()`.
+    ///
+    /// Declared in both crate roots (lib and bin) because these modules compile
+    /// into each. Each test binary is its own process, so each gets its own
+    /// lock — exactly the scope of the environment it guards. Integration tests
+    /// under `tests/` are separate binaries and declare a file-local lock.
+    pub static PROCESS_ENV: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+}
+
 pub mod billing {
     pub mod live_provider_contract;
     pub mod live_provider_fixture;
@@ -201,6 +227,37 @@ async fn main() -> anyhow::Result<()> {
     // memory otherwise). Installed BEFORE restore / modules so no financial
     // event or decision can be booked against the wrong journal.
     accounting::attach(&state, db.as_ref()).await;
+
+    // Part A §B — realized platform revenue poster. Installed BEFORE modules
+    // so a confirmed fee can never be recognized against a missing poster.
+    // `enabled = false` (the default) still attaches a poster: every attempt
+    // is then an explicit `skipped:disabled`, never a silent drop. With no
+    // database the sink is absent and attempts report `skipped:no_store`.
+    {
+        use bot_core::billing::revenue::{DbRevenueSink, RevenuePoster, RevenueSink};
+        let sink = db
+            .clone()
+            .map(|db| Arc::new(DbRevenueSink::new(db)) as Arc<dyn RevenueSink>);
+        let poster = RevenuePoster::new(&cfg.platform_revenue, sink, state.events.clone());
+        if poster.enabled() {
+            tracing::info!(
+                post_paper = cfg.platform_revenue.post_paper,
+                "platform revenue recognition ENABLED (realized evidence only)"
+            );
+        }
+        state.attach_revenue(Arc::new(poster));
+    }
+
+    // Part A §C — deployment tracked-wallet registry (0084). Attached when a
+    // database exists; the copy feed consults it only when
+    // `copy.wallet_tracker.enabled` is on. Without a database the feed uses
+    // the configured `copy.wallets` list alone (explicit, never invented).
+    if let Some(db) = db.clone() {
+        state.attach_wallet_tracker(Arc::new(
+            bot_core::trading_repository::wallet_tracker::DeploymentWalletTracker::new(db.clone()),
+        ));
+        state.attach_feed_retry(Arc::new(bot_core::db::feed_retry::FeedRetryRepo::new(db)));
+    }
 
     // TASK 6 — HA store (workers, leases with fencing, durable cursors,
     // recovery journal). Installed BEFORE registration and recovery.
@@ -342,8 +399,13 @@ async fn main() -> anyhow::Result<()> {
         })
         .map(|r| r.intent_id)
         .collect();
-    let worker_state =
-        ha::register_and_recover(&state, env!("CARGO_PKG_VERSION"), &ambiguous_intents).await;
+    let worker_state = ha::register_and_recover(
+        &state,
+        env!("CARGO_PKG_VERSION"),
+        &ambiguous_intents,
+        &accounting_report,
+    )
+    .await;
     info!(state = %worker_state, worker = %state.replica_id(), "worker ready");
 
     // ---- observability: event pump + state sampler ------------------------
@@ -407,6 +469,73 @@ async fn main() -> anyhow::Result<()> {
 
     // ---- recovery / reconciliation workers ---------------------------------
     let mut worker_handles = Vec::new();
+
+    // ---- public market-data candle pump (batch 12) -------------------------
+    // The WRITER half of `market_candles` (0083), which the Telegram panel
+    // reads. No tape/chain adapter ships in this build: the ingress handle is
+    // retained but idle, so nothing is aggregated or persisted until a
+    // verified adapter offers observed trades. The pump never invents a tick.
+    let mut _tape_ingest = None;
+    if cfg.market_data.candles_enabled {
+        let candle_sink = if cfg.market_data.persist {
+            db.as_ref().map(|db| {
+                Arc::new(bot_core::db::market_candles::MarketCandleRepo::new(
+                    db.clone(),
+                )) as Arc<dyn sniper_suite::market_data_pump::CandleSink>
+            })
+        } else {
+            None
+        };
+        if cfg.market_data.persist && candle_sink.is_none() {
+            warn!(
+                "market_data.persist is on but no database is attached; \
+                 candles stay in the in-memory ring only"
+            );
+        }
+        match sniper_suite::market_data_pump::CandlePump::spawn(
+            &cfg.market_data,
+            candle_sink,
+            shutdown.clone(),
+        ) {
+            Ok((ingest, handle)) => {
+                pump_handles.push(handle);
+                _tape_ingest = Some(ingest);
+                info!(
+                    persist = cfg.market_data.persist && db.is_some(),
+                    "candle pump attached; awaiting a verified tape source (none ships in this build)"
+                );
+            }
+            Err(e) => {
+                anyhow::bail!("market_data candle pump could not start: {e}");
+            }
+        }
+    }
+
+    // ---- leader-discovery refresh (batch 12, ledger source batch 14) --------
+    // The WRITER half of `leader_stats` (0085), which the authenticated
+    // discovery API reads. The source is the PUBLIC integer leg ledger
+    // `market_trade_legs` (0088) — org-neutral, no floats — paired by the pure
+    // `round_trips::pair`. The chain observer that WRITES legs into that ledger
+    // is still open, so until it runs the ledger is empty and the job honestly
+    // reports `empty_observation` and writes nothing.
+    if let Some(db) = &db {
+        let stats_sink = Arc::new(bot_core::db::leader_stats::LeaderStatsRepo::new(db.clone()))
+            as Arc<dyn sniper_suite::discovery_refresh::LeaderStatsSink>;
+        let leg_source = Arc::new(
+            sniper_suite::ledger_round_trip_source::LedgerRoundTripSource::from_db(
+                db.clone(),
+                bot_core::db::market_trade_legs::MAX_LEG_READ_LIMIT,
+            ),
+        ) as Arc<dyn sniper_suite::discovery_refresh::RoundTripSource>;
+        if let Some(handle) = sniper_suite::discovery_refresh::DiscoveryRefresh::spawn(
+            Some(leg_source),
+            stats_sink,
+            cfg.copy.discovery.clone(),
+            shutdown.clone(),
+        ) {
+            worker_handles.push(handle);
+        }
+    }
     if email_config.enabled {
         if let Some(db_email) = db.as_ref() {
             let provider = email_config.build_provider()?;
@@ -1408,6 +1537,31 @@ async fn spawn_modules(
         } else {
             None
         };
+        // Batch 11: durable per-user UX settings when a database + deployment
+        // organization are known; otherwise the bot keeps the in-memory store.
+        // A durable backend failure is surfaced honestly by the UX, never
+        // silently defaulted. The panel source is read-only persisted candles.
+        let settings_store: Option<Arc<dyn module_telegram::settings::SettingsStore>> =
+            match (db, deployment_org) {
+                (Some(database), Some(org)) => Some(Arc::new(
+                    sniper_suite::telegram_settings_store::PgSettingsStore::new(
+                        Arc::clone(database),
+                        org,
+                    ),
+                )),
+                _ => None,
+            };
+        let panel_source: Option<Arc<dyn module_telegram::panel::PanelDataSource>> =
+            if cfg.telegram.panel_enabled {
+                db.map(|database| {
+                    Arc::new(sniper_suite::telegram_panel_source::CandlePanelSource::new(
+                        Arc::clone(database),
+                        cfg.telegram.panel_max_age_secs,
+                    )) as Arc<dyn module_telegram::panel::PanelDataSource>
+                })
+            } else {
+                None
+            };
         match console {
             Some(console) => {
                 let org = deployment_org.map(|o| o.as_uuid());
@@ -1437,7 +1591,15 @@ async fn spawn_modules(
                         }
                     }));
                 }
-                match module_telegram::spawn_with_console(state.clone(), Some(console), org).await {
+                match module_telegram::spawn_with_services(
+                    state.clone(),
+                    Some(console),
+                    org,
+                    settings_store.clone(),
+                    panel_source.clone(),
+                )
+                .await
+                {
                     Ok(Some(handle)) => {
                         handles.push(handle);
                         info!("module 5 (telegram) spawned with trade console");
@@ -1450,7 +1612,15 @@ async fn spawn_modules(
                     }
                 }
             }
-            None => match module_telegram::spawn(state.clone()).await {
+            None => match module_telegram::spawn_with_services(
+                state.clone(),
+                None,
+                deployment_org.map(|o| o.as_uuid()),
+                settings_store,
+                panel_source,
+            )
+            .await
+            {
                 Ok(Some(handle)) => {
                     handles.push(handle);
                     info!("module 5 (telegram) spawned");

@@ -23,6 +23,7 @@
 //! | 10 | wallet balance readable | `EXECUTION_UNAVAILABLE` |
 //! | 11 | venue readable, route resolvable, pool exists | `EXECUTION_UNAVAILABLE` / `INVALID_ROUTE` / `POOL_NOT_READY` |
 //! | 12 | safety gates (`gates::evaluate`) | `POOL_NOT_READY` / `TOKEN_STATE_INVALID` / `INSUFFICIENT_LIQUIDITY` / `CONCENTRATION_LIMIT` / `STALE_EVENT` |
+//! | 12b | external risk gate (`risk_intel.providers`, only when a provider is enabled) | `RISK_REJECTED` (flagged) / `EXECUTION_UNAVAILABLE` (no verdict, `fail_closed`) |
 //! | 13 | slippage engine finds an allowed tolerance | `SLIPPAGE_LIMIT` |
 //! | 14 | modelled price impact ≤ `sniper.max_price_impact_bps` | `PRICE_IMPACT_LIMIT` |
 //! | 15 | fee budget: executor fee policy accepts the configured priority fee; worst-case tx fee ≤ `sniper.max_entry_fee_lamports` | `FEE_LIMIT` |
@@ -119,8 +120,12 @@ struct Approved {
     market: MarketData,
     slippage: SlippageDecision,
     sized_lamports: u64,
-    // Retains aggregate risk capacity across approval, preparation, and send.
-    _reservation: Option<bot_core::global_risk::GlobalRiskReservation>,
+    // Retains aggregate risk capacity across approval, preparation, send AND
+    // the confirmation wait. The heartbeat renews the lease while this entry
+    // is in flight: `send_retries` (up to 5) x `confirm_timeout_ms` can reach
+    // or exceed the reservation TTL, and an expired lease hands this entry's
+    // capacity to another replica while the trade may still land.
+    _reservation: Option<bot_core::global_risk::ReservationHeartbeat>,
 }
 
 /// A transaction ready for the execution engine.
@@ -784,6 +789,37 @@ impl Sniper {
                 format!("gate {gate}: {detail}"),
             ));
         }
+        // 12b. External risk gate (Part A batch 6). Runs only when a provider
+        //      is enabled; the local gates above already passed, so a vendor
+        //      call never delays an entry the chain itself would refuse.
+        //      A flagged verdict refuses; silence refuses under fail_closed.
+        //      No caller (social, migration, anything) bypasses this.
+        if let Some(gate) = &self.external_risk {
+            let mint = match event.mint_pubkey() {
+                Some(m) => m,
+                None => {
+                    return Err(self.reject(
+                        lc,
+                        event,
+                        RejectReason::InvalidEvent,
+                        "mint unparseable",
+                    ))
+                }
+            };
+            if let Err(failure) = gate.check(&mint, Utc::now()).await {
+                let (reason, detail) = match failure {
+                    crate::risk_intel::providers::ExternalGateFailure::Flagged => (
+                        RejectReason::RiskRejected,
+                        "external risk provider flagged this mint".to_string(),
+                    ),
+                    crate::risk_intel::providers::ExternalGateFailure::Unavailable => (
+                        RejectReason::ExecutionUnavailable,
+                        "external risk verdict unavailable (fail_closed)".to_string(),
+                    ),
+                };
+                return Err(self.reject(lc, event, reason, detail));
+            }
+        }
         // 13. Slippage engine.
         let slippage = match slippage::decide(&slippage_inputs(
             sniper,
@@ -917,7 +953,7 @@ impl Sniper {
             market,
             slippage,
             sized_lamports,
-            _reservation: decision.take_reservation(),
+            _reservation: decision.take_reservation().map(|r| r.with_heartbeat()),
         })
     }
 
@@ -985,6 +1021,24 @@ impl Sniper {
                         "platform fee appended to snipe"
                     );
                     buy_req = buy_req.with_instruction(fee_ix);
+                    // Part A §B — freeze the intent-time rate before broadcast.
+                    freeze_sniper_fee_policy(&self.state, &cfg.platform_fee, intent_id).await;
+                    // Batch 36: record the acting tenant's immutable fee
+                    // PROJECTION (0076) tied to the intent-time policy, exactly
+                    // as the copy entry seam (batch 32). No-op in operator mode
+                    // (no tenant context / no bound sink); never fails the snipe.
+                    crate::platform_fee::project_tenant_sniper_fee(
+                        &self.state,
+                        self.tenant.as_ref(),
+                        self.fee_projection.as_ref(),
+                        &cfg.platform_fee,
+                        intent_id,
+                        lamports,
+                        &self.wallet.pubkey,
+                        self.state.execution_mode().await,
+                        Venue::PumpFun.as_str(),
+                    )
+                    .await;
                 }
                 let req = with_common(buy_req);
                 Ok(Prepared::Request {
@@ -1026,6 +1080,8 @@ impl Sniper {
                         "platform fee appended to pumpswap snipe"
                     );
                     req = req.with_instruction(fee_ix);
+                    // Part A §B — freeze the intent-time rate before broadcast.
+                    freeze_sniper_fee_policy(&self.state, &cfg.platform_fee, intent_id).await;
                 }
                 // Wrap enough SOL to cover the swap plus protocol/creator
                 // fees; the remainder is swept back by `unwrap_sol`.
@@ -1079,6 +1135,8 @@ impl Sniper {
                         "platform fee appended to raydium snipe"
                     );
                     req = req.with_instruction(fee_ix);
+                    // Part A §B — freeze the intent-time rate before broadcast.
+                    freeze_sniper_fee_policy(&self.state, &cfg.platform_fee, intent_id).await;
                 }
                 let mut req = with_common(req.with_instruction(swap_ix)).wrap_sol(lamports);
                 req.unwrap_sol = true;
@@ -1131,6 +1189,26 @@ impl Sniper {
                         "platform fee appended to cpmm snipe"
                     );
                     req = req.with_instruction(fee_ix);
+                    // Part A §B — freeze the intent-time rate before broadcast.
+                    freeze_sniper_fee_policy(&self.state, &cfg.platform_fee, intent_id).await;
+                    // Batch 39: record the acting tenant's immutable fee
+                    // PROJECTION (0076) tied to the intent-time policy, exactly
+                    // as the direct-curve entry seam (batch 36), attributed to
+                    // the Raydium CPMM venue the fee was assessed on. No-op in
+                    // operator mode (no tenant context / no bound sink); never
+                    // fails the snipe.
+                    crate::platform_fee::project_tenant_sniper_fee(
+                        &self.state,
+                        self.tenant.as_ref(),
+                        self.fee_projection.as_ref(),
+                        &cfg.platform_fee,
+                        intent_id,
+                        lamports,
+                        &self.wallet.pubkey,
+                        self.state.execution_mode().await,
+                        Venue::RaydiumCpmm.as_str(),
+                    )
+                    .await;
                 }
                 let mut req = with_common(req.with_instruction(swap_ix)).wrap_sol(lamports);
                 req.unwrap_sol = true;
@@ -1188,6 +1266,26 @@ impl Sniper {
                         "platform fee appended to launchlab snipe"
                     );
                     req = req.with_instruction(fee_ix);
+                    // Part A §B — freeze the intent-time rate before broadcast.
+                    freeze_sniper_fee_policy(&self.state, &cfg.platform_fee, intent_id).await;
+                    // Batch 40: record the acting tenant's immutable fee
+                    // PROJECTION (0076) tied to the intent-time policy, exactly
+                    // as the direct-curve (batch 36) and CPMM (batch 39) entry
+                    // seams, attributed to the Raydium LaunchLab venue the fee
+                    // was assessed on. No-op in operator mode (no tenant
+                    // context / no bound sink); never fails the snipe.
+                    crate::platform_fee::project_tenant_sniper_fee(
+                        &self.state,
+                        self.tenant.as_ref(),
+                        self.fee_projection.as_ref(),
+                        &cfg.platform_fee,
+                        intent_id,
+                        lamports,
+                        &self.wallet.pubkey,
+                        self.state.execution_mode().await,
+                        Venue::RaydiumLaunchLab.as_str(),
+                    )
+                    .await;
                 }
                 let mut req = with_common(req.with_instruction(swap_ix)).wrap_sol(lamports);
                 req.unwrap_sol = true;
@@ -1225,6 +1323,9 @@ impl Sniper {
                         lamports,
                     )
                     .await?;
+                    // Part A §B — freeze the intent-time rate before the
+                    // executable swap is built and broadcast.
+                    freeze_sniper_fee_policy(&self.state, &cfg.platform_fee, intent_id).await;
                     let recent = self.rpc.latest_blockhash(true).await?;
                     let (_q, tx, last_valid) = jupiter
                         .build_swap(
@@ -1620,6 +1721,27 @@ fn venue_name(v: &VenueData) -> &'static str {
 /// the observation time) so a replayed feed event or a post-crash retry maps
 /// onto the same ledger record. The route is part of the id: a curve buy and
 /// a Jupiter buy of the same launch are different transactions.
+/// Freeze the intent-time platform fee policy for a sniper route BEFORE the
+/// broadcast (Part A §B). Revenue recognition is wired only where a verified
+/// fee leg exists; the frozen snapshot is the prerequisite either way, and a
+/// later config change can never restate the rate this intent was priced at.
+async fn freeze_sniper_fee_policy(
+    state: &bot_core::state::Shared,
+    cfg: &bot_core::config::PlatformFeeConfig,
+    intent_id: &str,
+) {
+    let mode = state.execution_mode().await;
+    bot_core::billing::revenue::freeze_sol_fee_policy(
+        state,
+        cfg,
+        intent_id,
+        mode,
+        bot_core::billing::platform_fee::FeeSurface::Sniper,
+        "sniper",
+    )
+    .await;
+}
+
 pub(crate) fn snipe_intent_id(event: &LaunchEvent, mint: &Pubkey, route: &str) -> String {
     let launch_ref = event
         .signature

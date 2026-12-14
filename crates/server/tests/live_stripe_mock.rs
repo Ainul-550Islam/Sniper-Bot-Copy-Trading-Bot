@@ -28,6 +28,13 @@ use bot_core::billing::PlanCode;
 use bot_core::tenant::OrganizationId;
 use sniper_suite::billing::stripe_adapter::{StripeAdapter, StripeCheckoutIntent, StripeError};
 
+/// Process-env serialization for THIS test binary (batch 15).
+///
+/// Each file under `tests/` is its own process, so a file-local lock is exactly
+/// the right scope: these tests set live/credential env vars that other tests
+/// in the same binary read. Held for the whole test body.
+static PROCESS_ENV: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Stripe-shaped test key. stripe-mock accepts any bearer token; this is not a
 /// real credential and cannot reach a live account.
 const MOCK_KEY: &str = "sk_test_snipermock0000000000000000";
@@ -65,6 +72,7 @@ fn intent() -> StripeCheckoutIntent {
 /// perfectly reachable provider is configured.
 #[tokio::test]
 async fn live_stripe_refuses_without_live_billing_opt_in() {
+    let _env = PROCESS_ENV.lock().await;
     let Some(base) = mock_base() else { return };
     std::env::remove_var("LIVE_BILLING");
     let adapter = StripeAdapter::with_base_for_test(MOCK_KEY, base);
@@ -85,6 +93,7 @@ async fn live_stripe_refuses_without_live_billing_opt_in() {
 /// adapter's own parser.
 #[tokio::test]
 async fn live_stripe_creates_a_checkout_session_over_http() {
+    let _env = PROCESS_ENV.lock().await;
     let Some(base) = mock_base() else { return };
     std::env::set_var("LIVE_BILLING", "1");
     let adapter = StripeAdapter::with_base_for_test(MOCK_KEY, base.clone());
@@ -118,6 +127,7 @@ async fn live_stripe_creates_a_checkout_session_over_http() {
 /// out (Stripe deduplicates), and a second, different key must still succeed.
 #[tokio::test]
 async fn live_stripe_propagates_idempotency_key() {
+    let _env = PROCESS_ENV.lock().await;
     let Some(base) = mock_base() else { return };
     std::env::set_var("LIVE_BILLING", "1");
     let adapter = StripeAdapter::with_base_for_test(MOCK_KEY, base);

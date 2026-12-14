@@ -23,8 +23,15 @@
 //! The circuit breaker and router are pure state machines over an async
 //! trait — fully unit-tested offline with the `FakeLanding` test double (no sockets).
 
+pub mod factory;
 pub mod helius_sender;
 pub mod jito;
+pub mod parallel;
+pub mod send_transaction;
+pub mod tip_policy;
+
+pub use factory::{LandingRefusal, LandingService, RefusedRoute};
+pub use tip_policy::{TipMode, TipPolicy, TipPolicyError};
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};

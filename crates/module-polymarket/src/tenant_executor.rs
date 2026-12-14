@@ -319,23 +319,56 @@ impl TenantPolySink for NullPolySink {
     }
 }
 
+/// The position ids THIS executor opened (gap #22, same hazard as copy).
+///
+/// The core `Position` carries no tenant identity, so a position-bearing
+/// `AppState` shared by two tenants' Polymarket executors would project one
+/// tenant's book under another tenant's organization: `record_position` is
+/// told WHICH organization to write for, not where the position came from.
+/// Ownership is asserted from this executor's own outcomes and its
+/// tenant-scoped order journal, and the filter fails closed.
+type OwnedPositions = Arc<std::sync::Mutex<std::collections::HashSet<String>>>;
+
+fn owns(owned: &OwnedPositions, position_id: &str) -> bool {
+    owned
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(position_id)
+}
+
 fn spawn_position_projection(
     state: Shared,
     organization: OrganizationId,
     sink: Arc<dyn TenantPolySink>,
+    owned: OwnedPositions,
+    store: Arc<dyn crate::store::PolyStore>,
 ) -> tokio::task::JoinHandle<()> {
     let mut events = state.events.subscribe();
     tokio::spawn(async move {
+        // Seed ownership from the tenant-scoped order journal so a restart can
+        // still re-project positions this bot opened before it stopped. An
+        // unreadable journal seeds nothing rather than guessing.
+        if let Some(orders) = store.open_orders().await {
+            let mut guard = owned
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for order in orders {
+                if let Some(position_id) = order.position_id {
+                    guard.insert(position_id);
+                }
+            }
+        }
         // Reconcile the pre-existing in-memory book before consuming live
         // updates; a lagged broadcast is repaired by the same full snapshot.
-        persist_polymarket_positions(&state, organization, &sink).await;
+        persist_polymarket_positions(&state, organization, &sink, &owned).await;
         loop {
             match events.recv().await {
                 Ok(event) => {
                     let position = match event.as_ref() {
                         bot_core::events::AppEvent::PositionUpdate { position, .. }
                         | bot_core::events::AppEvent::PositionClosed { position, .. }
-                            if position.source == TradeSource::Polymarket =>
+                            if position.source == TradeSource::Polymarket
+                                && owns(&owned, &position.id) =>
                         {
                             Some(position)
                         }
@@ -357,7 +390,7 @@ fn spawn_position_projection(
                     }
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                    persist_polymarket_positions(&state, organization, &sink).await;
+                    persist_polymarket_positions(&state, organization, &sink, &owned).await;
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
@@ -369,9 +402,10 @@ async fn persist_polymarket_positions(
     state: &Shared,
     organization: OrganizationId,
     sink: &Arc<dyn TenantPolySink>,
+    owned: &OwnedPositions,
 ) {
     for position in state.all_positions().await {
-        if position.source == TradeSource::Polymarket {
+        if position.source == TradeSource::Polymarket && owns(owned, &position.id) {
             if let Err(error) = sink.record_position(&position, organization).await {
                 tracing::error!(position = %position.id, %error, "tenant Polymarket position projection failed during reconciliation");
                 state
@@ -396,6 +430,8 @@ pub struct TenantPolyExecutor {
     state: Mutex<TenantPolyState>,
     sink: Arc<dyn TenantPolySink>,
     position_pump: Option<tokio::task::JoinHandle<()>>,
+    /// Positions this executor opened; the projection may only forward these.
+    owned_positions: OwnedPositions,
 }
 
 impl TenantPolyExecutor {
@@ -425,6 +461,7 @@ impl TenantPolyExecutor {
             state: Mutex::new(tenant_state),
             sink: Arc::new(NullPolySink),
             position_pump: None,
+            owned_positions: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
         })
     }
 
@@ -438,6 +475,8 @@ impl TenantPolyExecutor {
             self.bot.state.clone(),
             self.context.organization_id(),
             Arc::clone(&sink),
+            Arc::clone(&self.owned_positions),
+            self.bot.journal_store(),
         ));
         self.sink = sink;
         self
@@ -633,6 +672,11 @@ impl TenantPolyExecutor {
         // fails after a venue fill, the durable order row still reserves
         // capacity while the local module is stopped.
         if let Some(position_id) = outcome.position_id.as_deref() {
+            // This executor opened it: the projection pump may forward it.
+            self.owned_positions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(position_id.to_string());
             if let Some(position) = self.bot.state.position(position_id).await {
                 if let Err(error) = self
                     .sink
@@ -829,7 +873,17 @@ mod position_projection_tests {
             count: AtomicUsize::new(0),
             changed: Notify::new(),
         });
-        let task = spawn_position_projection(state.clone(), organization, sink.clone());
+        let owned: OwnedPositions =
+            Arc::new(std::sync::Mutex::new(std::collections::HashSet::from([
+                "poly-projection-test".to_string(),
+            ])));
+        let task = spawn_position_projection(
+            state.clone(),
+            organization,
+            sink.clone(),
+            owned,
+            Arc::new(crate::store::MemoryPolyStore::new()),
+        );
         let position = bot_core::models::Position::new(
             "poly-projection-test".into(),
             TradeSource::Polymarket,

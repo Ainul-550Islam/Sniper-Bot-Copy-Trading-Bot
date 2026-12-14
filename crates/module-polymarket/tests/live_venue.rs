@@ -19,7 +19,7 @@
 //! but the file now compiles and runs everywhere instead of silently vanishing:
 //!
 //! ```text
-//! LIVE_POLYMARKET=1 cargo test -p module-polymarket --test live_venue -- --ignored --test-threads=1
+//! LIVE_POLYMARKET=1 cargo test -p module-polymarket --test live_venue --test-threads=1
 //! ```
 //!
 //! **What these tests do not and cannot prove:** order placement, cancelling,

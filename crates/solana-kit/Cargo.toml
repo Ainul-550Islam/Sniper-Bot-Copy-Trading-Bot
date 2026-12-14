@@ -43,6 +43,13 @@ tokio-stream.workspace = true
 spl-token.workspace = true
 spl-associated-token-account.workspace = true
 
+[features]
+default = []
+# Part A batch 8: ShredStream early-intake machinery. Without this feature an
+# enabled `[landing.shredstream]` config is REFUSED (never silently ignored).
+# The verified shred-proxy gRPC client is a follow-up; the gate ships now.
+shredstream = []
+
 [lib]
 name = "solana_kit"
 path = "src/lib.rs"

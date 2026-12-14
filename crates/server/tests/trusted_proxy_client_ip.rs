@@ -2,7 +2,7 @@
 //! production router/middleware, never a caller-controlled internal header.
 //! Rate tests are hermetic. The durable allowlist test is explicitly ignored
 //! unless requested with a real migrated PostgreSQL database:
-//! POSTGRES_URL=... cargo test -p sniper-suite --test trusted_proxy_client_ip -- --ignored
+//! POSTGRES_URL=... cargo test -p sniper-suite --test trusted_proxy_client_ip -- --nocapture
 
 use std::net::SocketAddr;
 use std::sync::Arc;

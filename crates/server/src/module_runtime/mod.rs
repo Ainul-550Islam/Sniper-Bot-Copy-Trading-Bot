@@ -27,8 +27,12 @@ pub mod module_handle;
 pub mod module_health;
 pub mod module_lifecycle;
 pub mod module_registry;
+pub mod tenant_copy_fee_projection;
+pub mod tenant_copy_restore;
+pub mod tenant_copy_store;
 pub mod tenant_module_factory;
 pub mod tenant_module_instance;
+pub mod tenant_sniper_fee_projection;
 
 pub use module_handle::ModuleHandle;
 pub use module_health::{HealthObservation, HealthReason, HealthState, ModuleHealth};

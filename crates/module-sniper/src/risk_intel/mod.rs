@@ -11,6 +11,7 @@
 //! | `bundler`        | same-funder / coordinated first-slot buyer clusters|
 //! | `honeypot`       | sell-path probe verdicts with TTL cache            |
 //! | `external`       | OPTIONAL third-party risk APIs (off by default)    |
+//! | `providers`      | verified vendor parsers + factory + entry gate     |
 //!
 //! Wiring status: the holder/bundler gates in `crate::gates` already expose
 //! `max_top_holder_pct` / `max_bundler_ratio` (P1). This module supplies the
@@ -25,6 +26,7 @@ pub mod external;
 pub mod first_slot;
 pub mod holders;
 pub mod honeypot;
+pub mod providers;
 pub mod service;
 
 pub use service::RiskIntelService;

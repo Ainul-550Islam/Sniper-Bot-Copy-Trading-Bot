@@ -123,6 +123,7 @@ positions.
 | `orphan_accounting_event` | a ledger event names a trade / position / order no module knows. Check whether the module record was lost (restore) before reversing the event with a correction. |
 | `unresolved_financial_event` with an `order_id` | a `Filled` / `PartiallyFilled` OMS order that no ledger event references: the venue reported a fill but nothing was booked. Compare `GET /api/orders/:id` with `GET /api/accounting/events`; if the fill is real, book a `correction` (`side` = the order side, `correlation_id` = the OMS order id) and open a defect — a module fill site failed to submit. |
 | `unresolved_financial_event` (no `order_id`) | pending durable write. Fix the database; `flush_pending` runs every maintenance interval; the finding clears when the row lands. |
+| `offsetting_mismatch` | the scope total balances but two positions inside it are wrong in opposite directions (A028). The detail names both position ids and each side's quantity. Compare `GET /api/positions` with `GET /api/accounting/events` filtered by `position_id` for BOTH ids — correcting only one would break the total that currently hides the pair. Book a correction per wrong position, referencing the finding. |
 
 Corrections are ordinary ledger events: idempotent on their reference,
 posted against `adjustments`, audited, and they must name what they answer

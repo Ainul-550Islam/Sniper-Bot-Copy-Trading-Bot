@@ -246,11 +246,11 @@ async fn matching_metadata_passes_the_gate_and_fills_in_paper_mode() {
 
     let result = executor.run(req).await.expect("run");
     assert_ne!(result.status, ExecStatus::Skipped);
-    assert!(!result
-        .error
-        .as_deref()
-        .unwrap_or("")
-        .contains("tenant broadcast denied"));
+    assert!(
+        !solana_kit::tenant_broadcast_guard::is_tenant_broadcast_denial(
+            result.error.as_deref().unwrap_or("")
+        )
+    );
 }
 
 #[tokio::test]

@@ -196,6 +196,7 @@ mod tests {
 
     #[test]
     fn ordinary_tests_prevent_accidental_live() {
+        let _live_billing = crate::test_env::PROCESS_ENV.blocking_lock();
         // In hermetic test env, live flags should not be set
         // We test that function returns true when no live env is set
         // (If env has live flags, this test would be in live mode and should not run as hermetic)

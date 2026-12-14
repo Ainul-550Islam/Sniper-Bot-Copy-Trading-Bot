@@ -235,6 +235,47 @@ pub fn command_requires(cmd: &Command) -> TgRole {
     }
 }
 
+/// Whether a message is free text that should open the token panel
+/// (Part A, entry A075).
+///
+/// The dispatcher calls this AFTER the UX commands and BEFORE the console,
+/// and only for text that is not a command at all. It returns `true` only for
+/// a single-token mint or accepted token-page link, so:
+///
+/// * every `/command` keeps its existing meaning — the consent flow, the
+///   trade desk and the kill switch are untouched;
+/// * ordinary chat is not swallowed: it still reaches `parse_command` and
+///   produces the usual "Unknown command" reply;
+/// * when a bot prefix is configured, a message not addressed to this bot is
+///   never treated as a paste.
+///
+/// This function does NOT parse or accept the mint; [`crate::panel::parse_paste`]
+/// remains the single authority, and it can still refuse with an explanation.
+pub fn is_free_text_paste(text: &str, prefix: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    // A configured prefix means the chat is shared: only messages addressed
+    // to this bot may be interpreted.
+    let prefix = prefix.trim();
+    if !prefix.is_empty() && !trimmed.starts_with(prefix) {
+        return false;
+    }
+    // Strip the addressing prefix, then never reinterpret a command:
+    // anything starting with '/' is a command, including the UX commands
+    // handled earlier.
+    let body = if prefix.is_empty() {
+        trimmed
+    } else {
+        trimmed[prefix.len()..].trim()
+    };
+    if body.starts_with('/') {
+        return false;
+    }
+    crate::panel::paste_ca::looks_like_token_paste(body)
+}
+
 /// Parse raw message text into a [`Command`].
 ///
 /// `prefix` (from config) is stripped first so several bots can share a chat.
@@ -1916,5 +1957,35 @@ mod tests {
             parse_command("/frobnicate", ""),
             Command::Unknown("frobnicate".into())
         );
+    }
+
+    #[test]
+    fn free_text_paste_detection_never_reinterprets_a_command() {
+        let mint = bs58::encode([2u8; 32]).into_string();
+        assert!(is_free_text_paste(&mint, ""));
+        assert!(is_free_text_paste(
+            &format!("https://pump.fun/coin/{mint}"),
+            ""
+        ));
+        // Commands are never pastes, even when they carry a mint.
+        assert!(!is_free_text_paste(&format!("/buy {mint} 1"), ""));
+        assert!(!is_free_text_paste("/confirm", ""));
+        assert!(!is_free_text_paste("/kill", ""));
+        assert!(!is_free_text_paste("/panel", ""));
+        // Ordinary chat is not a paste.
+        assert!(!is_free_text_paste("hello there", ""));
+        assert!(!is_free_text_paste("", ""));
+        assert!(!is_free_text_paste("   ", ""));
+    }
+
+    #[test]
+    fn a_configured_prefix_scopes_free_text_pastes_to_this_bot() {
+        let mint = bs58::encode([2u8; 32]).into_string();
+        // Not addressed to us: ignored entirely.
+        assert!(!is_free_text_paste(&mint, "!"));
+        // Addressed to us with the prefix: accepted as a paste candidate.
+        assert!(is_free_text_paste(&format!("!{mint}"), "!"));
+        // A command with the prefix is still a command.
+        assert!(!is_free_text_paste("!/status", "!"));
     }
 }

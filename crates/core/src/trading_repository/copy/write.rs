@@ -239,4 +239,45 @@ impl TenantCopyWrite {
             }
         }
     }
+
+    /// Transition one of the acting tenant's OPEN links to a terminal
+    /// status (`closed` / `orphaned` / `mismatch`). Guarded on
+    /// `status = 'open'`, so a link another replica already closed is not
+    /// re-closed: `Ok(false)` (zero rows) rather than a second transition.
+    /// A foreign or absent link also yields `Ok(false)` — the predicate
+    /// binds the acting organization, never another tenant's row.
+    pub async fn close_link(
+        &self,
+        write: &TenantWriteScope,
+        position_id: &str,
+        status: &str,
+        exit_event_id: Option<&str>,
+        note: Option<&str>,
+    ) -> Result<bool, RepositoryError> {
+        if !matches!(status, "closed" | "orphaned" | "mismatch") {
+            return Err(RepositoryError::Validation("link close status"));
+        }
+        let res = self
+            .db
+            .timed(
+                "tenant_copy_link_close",
+                sqlx::query(
+                    r#"UPDATE copy_links
+                          SET status = $3,
+                              exit_event_id = COALESCE($4, exit_event_id),
+                              note = COALESCE($5, note),
+                              closed_at = now(), updated_at = now()
+                        WHERE organization_id = $1 AND position_id = $2
+                          AND status = 'open'"#,
+                )
+                .bind(write.organization_id().as_uuid())
+                .bind(position_id)
+                .bind(status)
+                .bind(exit_event_id)
+                .bind(note)
+                .execute(self.db.pool()),
+            )
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
 }

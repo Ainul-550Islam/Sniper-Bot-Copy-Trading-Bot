@@ -30,6 +30,37 @@
 | `STAKING_E2E` | No | `STAKING_E2E` | No | test flag | `0` (validator e2e not run) | `cd programs/staking-suite && STAKING_E2E=1 cargo test --test validator_e2e` needs validator (excluded workspace) |
 | `POSTGRES_URL` (test) | No | `POSTGRES_URL` | Yes | test harness | `NOT_RUN` if missing | `db_integration` prints NOT_RUN |
 | `REDIS_URL` (test) | No | `REDIS_URL` | Yes | test harness | `NOT_RUN` if missing | `redis_integration` prints NOT_RUN |
+| `GLOBAL_RISK_ENTRY_RESERVATION_TTL_SECS` | No | `GLOBAL_RISK_ENTRY_RESERVATION_TTL_SECS` | No | `[global_risk]` `entry_reservation_ttl_secs` | 300s: an accepted, unsettled entry holds its aggregate capacity | Validation refuses anything outside 1..=3600; a programmatic out-of-range value is clamped, never treated as 0 |
+| `PLATFORM_REVENUE_ENABLED` | No | `PLATFORM_REVENUE_ENABLED` | No | `[platform_revenue]` `enabled` | false: no revenue rows are written | An assessed fee is never revenue; a live row without confirmed-fill / realized-settlement evidence is refused |
+| `PLATFORM_REVENUE_POST_PAPER` | No | `PLATFORM_REVENUE_POST_PAPER` | No | `[platform_revenue]` `post_paper` | false | Paper rows are labelled `paper_model` and can never be reported as live money |
+| `PLATFORM_REVENUE_CSV_MAX_ROWS` | No | `PLATFORM_REVENUE_CSV_MAX_ROWS` | No | `[platform_revenue]` `csv_max_rows` | 100000 | 0 refuses the operator export instead of streaming unbounded rows |
+| `LANDING_ENABLED` | No | `LANDING_ENABLED` | No | `[landing]` `enabled` | false: the existing single-route path | An enabled route without `url` + `layout_verified` is refused at config load |
+| `LANDING_PARALLEL_SEND` | No | `LANDING_PARALLEL_SEND` | No | `[landing]` `parallel_send` | true when landing is enabled | Same signed bytes to every healthy route; first ack wins |
+| `LANDING_FIRST_ACK_TIMEOUT_MS` | No | `LANDING_FIRST_ACK_TIMEOUT_MS` | No | `[landing]` `first_ack_timeout_ms` | 2000 | No ack inside the window is reported as unconfirmed, never as landed |
+| `LANDING_TIP_MODE` | No | `LANDING_TIP_MODE` | No | `[landing.tip]` `mode` | `fixed` | Closed vocabulary `fixed\|percentile`; anything else is refused |
+| `LANDING_TIP_FLOOR_LAMPORTS` | No | `LANDING_TIP_FLOOR_LAMPORTS` | No | `[landing.tip]` `floor_lamports` | 0 | Integer lamports; a floor above the ceiling is refused |
+| `LANDING_TIP_CEILING_LAMPORTS` | No | `LANDING_TIP_CEILING_LAMPORTS` | No | `[landing.tip]` `ceiling_lamports` | 1000000 | The tip is clamped to this ceiling, never exceeded |
+| `LANDING_TIP_PERCENTILE` | No | `LANDING_TIP_PERCENTILE` | No | `[landing.tip]` `percentile` | 50 | Must be 1..100 in `percentile` mode |
+| `SHREDSTREAM_ENABLED` | No | `SHREDSTREAM_ENABLED` | No | `[landing.shredstream]` `enabled` | false | Enabling without the `shredstream` cargo feature is refused, not silently ignored |
+| `SHREDSTREAM_ENDPOINT` | No | `SHREDSTREAM_ENDPOINT` | No | `[landing.shredstream]` `endpoint` | empty | Enabled with an empty endpoint refuses startup; no endpoint is guessed |
+| `SHREDSTREAM_AUTH_TOKEN` | Optional secret | `SHREDSTREAM_AUTH_TOKEN` | Yes | `[landing.shredstream]` `auth_token_env` | empty (proxy without auth) | Never logged; only sent to the configured proxy |
+| `MARKET_DATA_CANDLES_ENABLED` | No | `MARKET_DATA_CANDLES_ENABLED` | No | `[market_data]` `candles_enabled` | false | Candle aggregation is off; no public surface is served |
+| `MARKET_DATA_TIMEFRAMES` | No | `MARKET_DATA_TIMEFRAMES` | No | `[market_data]` `timeframes` | `1m,5m,1h` | Closed vocabulary `1s\|1m\|5m\|1h`; unknown frames are refused |
+| `MARKET_DATA_PERSIST` | No | `MARKET_DATA_PERSIST` | No | `[market_data]` `persist` | false | Requires `candles_enabled`; writes the public `market_candles` table (0083) |
+| `MARKET_DATA_RETENTION_DAYS` | No | `MARKET_DATA_RETENTION_DAYS` | No | `[market_data]` `retention_days` | 30 | Bounds the public candle history |
+| `MARKET_DATA_TOKEN_META_TTL_SECS` | No | `MARKET_DATA_TOKEN_META_TTL_SECS` | No | `[market_data]` `token_meta_ttl_secs` | 3600 | 0 disables caching; every served metadata row carries its source tag |
+| `SNIPER_MIGRATION_ENABLED` | No | `SNIPER_MIGRATION_ENABLED` | No | `[sniper.migration]` `enabled` | false | Migration detection is off |
+| `SNIPER_MIGRATION_FINAL_STRETCH_PCT` | No | `SNIPER_MIGRATION_FINAL_STRETCH_PCT` | No | `[sniper.migration]` `final_stretch_pct` | 90 | Must be 1..100 (curve-progress percent, integer) |
+| `SNIPER_SOCIAL_ENABLED` | No | `SNIPER_SOCIAL_ENABLED` | No | `[sniper.social]` `enabled` | false | Each source needs `layout_verified`; an unverified source is refused |
+| `SNIPER_RISK_INTEL_FAIL_CLOSED` | No | `SNIPER_RISK_INTEL_FAIL_CLOSED` | No | `[sniper.risk_intel]` `fail_closed` | true | An unreachable ENABLED provider refuses the entry; setting false is an explicit operator opt-out |
+| `RUGCHECK_API_KEY` / `GOPLUS_API_KEY` / `BIRDEYE_API_KEY` / `DEXSCREENER_API_KEY` | Only when that provider is enabled | same names | Yes | `[sniper.risk_intel.providers]` `api_key_env` | empty (provider stays OFF) | An enabled provider without its credential is refused at config load |
+| `X_BEARER_TOKEN` | Only when the X social source is enabled | `X_BEARER_TOKEN` | Yes | `[sniper.social.sources]` `credential_env` | empty | Enabled source without a credential refuses startup |
+| `BILLING_CRYPTO_ENABLED` | No | `BILLING_CRYPTO_ENABLED` | No | `[billing.crypto]` `enabled` | false | The crypto adapter is not registered |
+| `BILLING_CRYPTO_PAY_TO` | Required when crypto billing is enabled | `BILLING_CRYPTO_PAY_TO` | No (public address) | `[billing.crypto]` `pay_to` | empty | Empty ⇒ the adapter refuses to quote an invoice |
+| `BILLING_CRYPTO_ASSET` | No | `BILLING_CRYPTO_ASSET` | No | `[billing.crypto]` `asset` | `USDC` | Closed vocabulary `SOL\|USDC` |
+| `BILLING_CRYPTO_ASSET_MINT` | Required for an SPL asset | `BILLING_CRYPTO_ASSET_MINT` | No | `[billing.crypto]` `asset_mint` | empty | Never derived from a symbol; an SPL invoice without an explicit mint is refused |
+| `BILLING_CRYPTO_REQUIRED_CONFIRMATIONS` | No | `BILLING_CRYPTO_REQUIRED_CONFIRMATIONS` | No | `[billing.crypto]` `required_confirmations` | 1 | Credit requires this depth; `detected` is never `paid` |
+| `BILLING_CRYPTO_RATE_SOURCE` | Required when crypto billing is enabled | `BILLING_CRYPTO_RATE_SOURCE` | No | `[billing.crypto]` `rate_source` | empty | Empty ⇒ refuse to quote: the frozen rate must name its source |
 
 ## Config Templates
 

@@ -3884,6 +3884,7 @@ dependencies = [
  "hmac 0.12.1",
  "http",
  "http-body-util",
+ "k256",
  "module-copy",
  "module-polymarket",
  "module-sniper",

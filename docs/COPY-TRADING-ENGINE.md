@@ -294,6 +294,120 @@ SL/TP from `risk.default_*`), `mark_copied`, `copy_links` row
 
 ---
 
+### Marks are version-guarded (A035)
+
+The exit sweeper reads every open copy position, then spends an RPC round
+trip fetching a price for each. That gap is long enough for a mirrored fill,
+a partial exit or the reconciler to rewrite the position. The sweeper used to
+`upsert_position` its whole pre-RPC snapshot with the new mark attached,
+which silently restored the OLD quantity, cost basis and status — a fill
+could disappear from the book and reappear later as an unexplainable
+`quantity_mismatch` in leader↔follower reconciliation.
+
+Marks now go through `AppState::mark_position_versioned(id, expected_version,
+mark)`:
+
+* `Position.version` is an in-process optimistic-concurrency token that every
+  state write advances (`upsert_position`, `with_position`, `close_position`);
+* the compare and the write happen under ONE lock, so no writer slips between
+  them;
+* a mismatch writes NOTHING and returns the live record. The sweeper rebases
+  ONCE against that version — the price observation is still valid — and only
+  `last_mark` / `trailing_high_water` move. The quantity another writer
+  committed always survives;
+* `trailing_high_water` is the max of the live value and the new mark, never a
+  replacement, so a lower mark cannot lower the trailing-stop anchor;
+* a terminal position is never re-marked, and a non-finite or non-positive
+  price is refused without advancing the version.
+
+The token is process-local by design: it guards concurrent writers inside one
+replica. Cross-replica money truth stays with the accounting ledger, so
+`version` is not a persisted column and legacy rows decode as `0`.
+
+### Token decimals are read, not assumed (GAP 108)
+
+A pump.fun **bonding-curve** mint has 6 decimals — that is a protocol invariant.
+A **graduated** mint does not: it keeps whatever decimals it was created with.
+The engine used `1_000_000` for both, in three distinct roles:
+
+| Role | Now |
+|---|---|
+| "one whole token" quote reference for the mark | `rpc.token_decimals` → `bot_core::maths::one_whole_token_raw(d)` |
+| raw conversion of the sell quantity | `exit_base_decimals(rpc, mint, curve_complete)` |
+| raw conversion of a booked Jupiter buy | `rpc.token_decimals`, error ⇒ nothing is booked |
+
+`exit_base_decimals` returns the named constant `PUMP_CURVE_DECIMALS` only on the
+curve branch, where 6 is guaranteed. On the graduated branch it reads the mint,
+and an unreadable mint is an **error** — never a fallback guess, because a wrong
+scale here moves money.
+
+Why the scale matters, with the witnessed numbers: for a 9-decimal mint the old
+mark asked the aggregator to price 0.001 of a token and booked it as the price of
+one, so a healthy position read **0.002 SOL instead of 2.0** — a 99.9% loss that
+fires the stop-loss. The old sell sizing asked for `2_000_000` raw where the
+holding was `2_000_000_000`: **0.1% of the position sold, then booked as closed**.
+
+`one_whole_token_raw` saturates above 19 decimals (`10^20` overflows `u64`). That
+is a quote reference, so a saturated value is a wrong-but-huge mark rather than a
+panic; sizing never saturates, it errors. Transfer-fee and Token-2022 hook mints
+are **not** handled — this fixes the scale, not a mint that delivers fewer tokens
+than the swap quotes.
+
+### A graduated curve is a market state, not a load failure (GAP 108)
+
+`PumpContext::load` is the strict loader: it returns `Err` on
+`CurveRefusal::Graduated`. Both copy money paths called it and only *then*
+branched on `ctx.curve.complete` to select Jupiter — so the aggregator branch was
+**unreachable** and a copy position in a graduated token could never be sold. The
+sweeper retried a permanent error every round.
+
+Both `sell_position` and the mirrored buy now use `PumpContext::load_observed` and
+refuse only `CurveRefusal::EmptyReserves`, where there is genuinely no price to
+trade against. Witnessed in `crates/module-copy/tests/exit_decimals.rs`: with the
+strict load restored the aggregator is asked for **nothing at all** (`[]`), with
+the observed load it is asked for the correctly sized `2_000_000_000`.
+
+### An unresolved rule-driven exit is durable evidence (GAP 108)
+
+The sweeper's TP/SL/trailing/max-hold exits have no leader event behind them, so
+an ambiguous broadcast used to be recorded only in an in-process latch.
+Reconciliation derives `UnresolvedExit` from the **copy journal**, so after a
+restart it reported nothing and auto-exit stayed armed.
+
+`ExitSweeper` now writes a `copy_events` row before latching: `side="sell"`,
+`stage="AMBIGUOUS"`, position and intent named, `event_id="sweep-exit-{intent}"`
+(idempotent per attempt) and **`leader=""` on purpose** — reconciliation matches
+leader activity on `leader`, so the row feeds the unresolved-exit guard without
+being reported as "the leader sold". A failed write is surfaced as a journal error
+saying the guard will not survive a restart.
+
+This is **not** the only thing preventing a double sale, and is not claimed to be:
+`sell_position` already refuses while the execution ledger holds a live exit for
+the same wallet+mint, and the server rehydrates that ledger at startup. The two
+proven effects are the reconciliation finding, and a durable input to the live-exit
+guard that survives the degraded restore path (`list_open` unreadable ⇒ the
+duplicate guard starts empty).
+
+### Speculative fills are never booked (A035)
+
+Reconciliation suggests `MirrorExit` only for a holding it can prove. An
+entry still live in the execution ledger (`EntryFate::Unknown`) means the
+chain may never have delivered those tokens, and an ambiguous previous sale
+means the position may already be gone. Either condition forces `Flag`, even
+with `reconcile_auto_exit && mirror_exits`, and the corresponding
+`ambiguous_entry` / `unresolved_exit` finding names the record to reconcile
+first.
+
+The same guard covers an entry the ledger proves **absent**
+(`EntryFate::Failed`: failed, expired, or `reconciled` carrying a failure
+class). There is nothing to sell, so the finding is `Flag` with the detail
+"our entry never landed … recovery owns the cleanup" — reconciliation must not
+race `CleanupFailedEntry`. A reconciliation that confirmed the entry (no
+failure class) is a holding and is mirrored normally. Both halves are witnessed
+in `crates/module-copy/tests/reconciliation.rs`
+(`a_leader_exit_never_sells_an_entry_reconciled_as_not_landed` and
+`a_leader_exit_mirrors_when_the_entry_reconciled_as_landed`).
+
 ## 9. Ordering
 
 `OrderingTracker` keeps one cursor per leader (highest processed slot + its

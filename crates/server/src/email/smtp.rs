@@ -449,6 +449,7 @@ mod tests {
 
     #[test]
     fn provider_construction_validates_inputs() {
+        let _env = crate::test_env::PROCESS_ENV.blocking_lock();
         std::env::remove_var("TEST_SMTP_PW_ABSENT");
         let e = SmtpProvider::new(
             "mail.example.com",

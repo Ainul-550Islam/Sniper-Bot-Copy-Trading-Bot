@@ -268,9 +268,13 @@ impl RiskCode {
     pub fn from_global(reason: crate::global_risk::GlobalRejectReason) -> RiskCode {
         use crate::global_risk::GlobalRejectReason as G;
         match reason {
-            G::GlobalKillSwitch | G::VenueKillSwitch | G::StrategyKillSwitch => {
-                RiskCode::GlobalKillSwitch
-            }
+            // An unreadable switch journal is presented to the modules as a
+            // kill switch, because that is exactly how it behaves: entries are
+            // refused until the operator's runtime switch state is provable.
+            G::GlobalKillSwitch
+            | G::VenueKillSwitch
+            | G::StrategyKillSwitch
+            | G::SwitchJournalUnavailable => RiskCode::GlobalKillSwitch,
             G::MaxOpenPositions
             | G::OrderNotional
             | G::PortfolioExposure
@@ -280,9 +284,12 @@ impl RiskCode {
             | G::AssetExposure => RiskCode::GlobalExposure,
             G::DailyLoss => RiskCode::GlobalDailyLoss,
             G::Drawdown => RiskCode::GlobalDrawdown,
-            G::ReferenceRateMissing | G::InvalidRequest | G::InvalidPortfolio => {
-                RiskCode::GlobalUnavailable
-            }
+            // A lost reservation lease is "the risk plane cannot prove
+            // capacity right now", not a bad request and not an operator stop.
+            G::ReservationLeaseLost
+            | G::ReferenceRateMissing
+            | G::InvalidRequest
+            | G::InvalidPortfolio => RiskCode::GlobalUnavailable,
         }
     }
 

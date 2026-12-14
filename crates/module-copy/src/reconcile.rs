@@ -22,6 +22,28 @@
 //! This module compares our own records with each other; it does not read
 //! the chain. On-chain truth for our own transactions is the execution
 //! ledger's job (`bot_core::reconciliation`), which stays authoritative.
+//!
+//! # Two invariants this module protects (A035)
+//!
+//! **Speculative fills are never booked.** A position whose entry is still
+//! live in the execution ledger ([`EntryFate::Unknown`]) is not a holding we
+//! may sell: the chain may never have delivered those tokens. An ambiguous
+//! previous exit is the same problem from the other side — the sale may
+//! already have landed. Either condition downgrades the suggested action to
+//! [`ReconAction::Flag`], so `reconcile_auto_exit` cannot turn an unproven
+//! record into a market order. The findings (`ambiguous_entry`,
+//! `unresolved_exit`) name the record an operator must reconcile first.
+//!
+//! **Marks are version-guarded.** This module compares QUANTITIES, never
+//! prices: `last_mark` is not evidence of a holding. The mark itself is
+//! written by the exit sweeper through
+//! `bot_core::state::AppState::mark_position_versioned`, which compares the
+//! position version it read against the live record under one lock. Before
+//! that guard, the sweeper upserted a whole pre-RPC snapshot over the live
+//! position, so a mark could silently undo a concurrent mirrored fill —
+//! which would then surface here as a `quantity_mismatch` that no operator
+//! could explain. A refused mark is rebased once onto the live version; the
+//! quantity a concurrent writer committed always survives.
 
 use std::collections::HashMap;
 
@@ -258,27 +280,50 @@ pub fn reconcile(inputs: &ReconInputs) -> ReconReport {
                 action: ReconAction::Flag,
             });
         }
+        // A035: an entry that is still live in the execution ledger is not a
+        // holding we may sell. Auto-exiting it would book a speculative fill
+        // against tokens the chain may never have delivered. The
+        // `ambiguous_entry` finding below names the record to reconcile.
+        let fate = position
+            .entry_signature
+            .as_deref()
+            .filter(|sig| !sig.is_empty())
+            .map(|sig| entry_fate(ledger_by_sig.get(sig).copied()));
+        let ambiguous_entry = fate == Some(EntryFate::Unknown);
+        // A035/A168: an entry the ledger proves never landed (failed, expired,
+        // or reconciled WITH a failure class) is not a holding either. Selling
+        // it would book a speculative fill against tokens that do not exist.
+        // Recovery owns its cleanup; reconciliation must not race it.
+        let absent_entry = fate == Some(EntryFate::Failed);
         if let Some((sold_at, event_id, tokens)) = last_sell {
             let re_bought = last_buy.map(|t| t > sold_at).unwrap_or(false);
             if !re_bought {
-                let action = if inputs.auto_exit && !unresolved_exit {
-                    ReconAction::MirrorExit {
-                        position_id: position.id.clone(),
-                        fraction: 1.0,
-                    }
-                } else {
-                    ReconAction::Flag
-                };
+                let action =
+                    if inputs.auto_exit && !unresolved_exit && !ambiguous_entry && !absent_entry {
+                        ReconAction::MirrorExit {
+                            position_id: position.id.clone(),
+                            fraction: 1.0,
+                        }
+                    } else {
+                        ReconAction::Flag
+                    };
                 findings.push(Finding {
                     kind: FindingKind::LeaderExitedWeHold,
                     leader: link.leader.clone(),
                     mint: link.mint.clone(),
                     position_id: Some(position.id.clone()),
-                    detail: format!(
-                        "leader sold {tokens:.4} tokens at {} (event {event_id}); we hold {:.4}",
-                        sold_at.to_rfc3339(),
-                        position.qty
-                    ),
+                    detail: if absent_entry {
+                        format!(
+                            "leader sold {tokens:.4} tokens at {} (event {event_id}); our entry never landed in the execution ledger, so there is nothing to sell — recovery owns the cleanup",
+                            sold_at.to_rfc3339()
+                        )
+                    } else {
+                        format!(
+                            "leader sold {tokens:.4} tokens at {} (event {event_id}); we hold {:.4}",
+                            sold_at.to_rfc3339(),
+                            position.qty
+                        )
+                    },
                     action,
                 });
             }
@@ -336,7 +381,7 @@ pub fn reconcile(inputs: &ReconInputs) -> ReconReport {
             });
         }
         if let Some(sig) = p.entry_signature.as_deref().filter(|s| !s.is_empty()) {
-            if entry_fate(ledger_by_sig.get(sig).map(|r| r.state)) == EntryFate::Unknown {
+            if entry_fate(ledger_by_sig.get(sig).copied()) == EntryFate::Unknown {
                 findings.push(Finding {
                     kind: FindingKind::AmbiguousEntry,
                     leader: p.copied_wallet.clone().unwrap_or_default(),
@@ -597,5 +642,92 @@ mod tests {
             2
         );
         assert_eq!(ExecutionState::Submitted.as_str(), "submitted");
+    }
+
+    /// A035: an unproven entry must never become a market order.
+    fn ledger_record(state: &str, signature: &str) -> ExecutionRecord {
+        let json = serde_json::json!({
+            "intent_id": "i-amb", "module": "copy", "label": "copy-m1", "wallet": "w", "symbol": "m1",
+            "state": state, "attempts": 1, "signature": signature, "blockhash": null,
+            "last_valid_block_height": null, "priority_fee_micro_lamports": 0, "failure": null,
+            "error": null, "created_at": Utc::now(), "updated_at": Utc::now(),
+        });
+        serde_json::from_value(json).unwrap()
+    }
+
+    #[test]
+    fn an_ambiguous_entry_disables_reconciliation_auto_sell() {
+        let inputs = ReconInputs {
+            links: vec![open_link("p1", "A", "m1", 100.0)],
+            positions: vec![position("p1", "m1", 100.0, Some("A"), Some("s-amb"))],
+            activity: vec![activity("e-sell", "A", "m1", "sell", 60, 5000.0)],
+            ledger: vec![ledger_record("submitted", "s-amb")],
+            auto_exit: true,
+            ..Default::default()
+        };
+        let report = reconcile(&inputs);
+        assert_eq!(report.count(FindingKind::AmbiguousEntry), 1);
+        let exited = report
+            .findings
+            .iter()
+            .find(|f| f.kind == FindingKind::LeaderExitedWeHold)
+            .expect("the leader exit is still reported");
+        assert_eq!(
+            exited.action,
+            ReconAction::Flag,
+            "an unproven entry must not be auto-sold: {exited:?}"
+        );
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|f| matches!(f.action, ReconAction::MirrorExit { .. })),
+            "{:?}",
+            report.findings
+        );
+    }
+
+    #[test]
+    fn a_confirmed_entry_still_allows_the_mirrored_exit() {
+        let inputs = ReconInputs {
+            links: vec![open_link("p1", "A", "m1", 100.0)],
+            positions: vec![position("p1", "m1", 100.0, Some("A"), Some("s-ok"))],
+            activity: vec![activity("e-sell", "A", "m1", "sell", 60, 5000.0)],
+            ledger: vec![ledger_record("confirmed", "s-ok")],
+            auto_exit: true,
+            ..Default::default()
+        };
+        let report = reconcile(&inputs);
+        assert_eq!(report.count(FindingKind::AmbiguousEntry), 0);
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| matches!(f.action, ReconAction::MirrorExit { .. })),
+            "a proven holding must still mirror the leader exit: {:?}",
+            report.findings
+        );
+    }
+
+    #[test]
+    fn an_ambiguous_entry_and_an_ambiguous_exit_both_block_the_sale() {
+        let mut sell = activity("e-sell", "A", "m1", "sell", 60, 5000.0);
+        sell.stage = "AMBIGUOUS".into();
+        sell.position_id = Some("p1".into());
+        let inputs = ReconInputs {
+            links: vec![open_link("p1", "A", "m1", 100.0)],
+            positions: vec![position("p1", "m1", 100.0, Some("A"), Some("s-amb"))],
+            activity: vec![sell],
+            ledger: vec![ledger_record("submitted", "s-amb")],
+            auto_exit: true,
+            ..Default::default()
+        };
+        let report = reconcile(&inputs);
+        assert_eq!(report.count(FindingKind::AmbiguousEntry), 1);
+        assert_eq!(report.count(FindingKind::UnresolvedExit), 1);
+        assert!(report
+            .findings
+            .iter()
+            .all(|f| f.action == ReconAction::Flag));
     }
 }

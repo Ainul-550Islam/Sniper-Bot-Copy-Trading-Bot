@@ -157,15 +157,12 @@ mod tests {
 
     #[tokio::test]
     async fn probe_without_configuration_is_unavailable_not_fake_healthy() {
-        let _lock = crate::custody::test_support::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _env = crate::test_env::PROCESS_ENV.lock().await;
         std::env::remove_var("KMS_KEY_ID");
         std::env::remove_var("AWS_ACCESS_KEY_ID");
         std::env::remove_var("AWS_SECRET_ACCESS_KEY");
         let (config, state) = KmsConfig::from_env();
         assert!(!state.ready());
-        drop(_lock); // release the env lock before awaiting
         let readiness = deployment_readiness(&config).await;
         assert!(!readiness.is_ready());
         assert_eq!(readiness.health_state(), HealthState::Unavailable);
@@ -176,9 +173,7 @@ mod tests {
 
     #[tokio::test]
     async fn probe_of_unreachable_kms_is_unavailable_with_dependency_named() {
-        let _lock = crate::custody::test_support::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _env = crate::test_env::PROCESS_ENV.lock().await;
         std::env::set_var("KMS_KEY_ID", "1234abcd-12ab-34cd-56ef-1234567890ab");
         std::env::set_var("KMS_REGION", "us-east-1");
         std::env::set_var("KMS_ENDPOINT", "http://127.0.0.1:1");
@@ -189,7 +184,6 @@ mod tests {
         );
         let (config, state) = KmsConfig::from_env();
         assert!(state.ready());
-        drop(_lock); // release the env lock before awaiting
         let readiness = deployment_readiness(&config).await;
         assert!(!readiness.is_ready());
         assert_eq!(readiness.health_state(), HealthState::Unavailable);

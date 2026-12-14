@@ -561,6 +561,40 @@ components:
       - dunning_state
       - as_of
       type: object
+    CandlePage:
+      properties:
+        count:
+          type: integer
+        items:
+          items:
+            $ref: '#/components/schemas/MarketCandle'
+          type: array
+        mint:
+          type: string
+        next_before:
+          description: Exclusive next-page bound; null when the page was not full.
+          type:
+          - integer
+          - 'null'
+        note:
+          type: string
+        organization_id:
+          format: uuid
+          type: string
+        source:
+          enum:
+          - market_candles
+          type: string
+        timeframe:
+          type: string
+      required:
+      - organization_id
+      - mint
+      - timeframe
+      - count
+      - items
+      - source
+      type: object
     CheckoutRequest:
       additionalProperties: false
       description: Client supplies only plan_code + idempotency, never amount/currency.
@@ -743,6 +777,316 @@ components:
       - kind
       - reference
       type: object
+    CryptoCheckoutRequest:
+      additionalProperties: false
+      description: Operator-supplied frozen quote. Integer money only; the rate is frozen at creation
+        and never re-priced.
+      properties:
+        amount_cents:
+          description: Fiat amount in cents (integer money).
+          minimum: 1
+          type: integer
+        invoice_id:
+          description: Optional fiat invoice this settlement settles.
+          format: uuid
+          type:
+          - string
+          - 'null'
+        rate_micros:
+          description: 'Frozen rate: fiat cents per WHOLE asset ×1e6. Provenance is stamped from billing.crypto.rate_source.'
+          minimum: 1
+          type: integer
+      required:
+      - amount_cents
+      - rate_micros
+      type: object
+    CryptoInvoiceList:
+      properties:
+        count:
+          minimum: 0
+          type: integer
+        invoices:
+          items:
+            $ref: '#/components/schemas/CryptoInvoiceView'
+          type: array
+        organization_id:
+          format: uuid
+          type: string
+      required:
+      - organization_id
+      - invoices
+      - count
+      type: object
+    CryptoInvoiceView:
+      description: 'detected is NOT confirmed: credit requires required depth + exact amount + a named
+        tx_signature.'
+      properties:
+        amount_raw:
+          description: Exact expected transfer in raw base units, as a STRING (avoids JS rounding past
+            2^53).
+          type: string
+        amount_received_raw:
+          description: Observed raw units, as a STRING. Never assumed.
+          type: string
+        asset:
+          enum:
+          - SOL
+          - USDC
+          type: string
+        asset_mint:
+          type: string
+        chain:
+          enum:
+          - solana
+          type: string
+        checkout_session_id:
+          format: uuid
+          type:
+          - string
+          - 'null'
+        confirmed_at:
+          format: date-time
+          type:
+          - string
+          - 'null'
+        created_at:
+          format: date-time
+          type: string
+        decimals:
+          maximum: 18
+          minimum: 0
+          type: integer
+        detected_at:
+          format: date-time
+          type:
+          - string
+          - 'null'
+        expires_at:
+          format: date-time
+          type: string
+        id:
+          format: uuid
+          type: string
+        invoice_id:
+          format: uuid
+          type:
+          - string
+          - 'null'
+        observed_confirmations:
+          minimum: 0
+          type: integer
+        organization_id:
+          format: uuid
+          type: string
+        pay_to:
+          description: Receiving address (base58).
+          type: string
+        rate_micros:
+          description: Frozen rate as a STRING.
+          type:
+          - string
+          - 'null'
+        rate_source:
+          description: Provenance of the frozen rate.
+          type:
+          - string
+          - 'null'
+        reference:
+          description: Unique payer memo/reference; globally unique so one payment cannot settle two invoices.
+          type: string
+        required_confirmations:
+          minimum: 1
+          type: integer
+        status:
+          enum:
+          - awaiting_payment
+          - detected
+          - confirmed
+          - underpaid
+          - overpaid
+          - expired
+          - canceled
+          type: string
+        tx_signature:
+          description: Chain transaction that settled; globally unique when present.
+          type:
+          - string
+          - 'null'
+        updated_at:
+          format: date-time
+          type: string
+      required:
+      - id
+      - organization_id
+      - chain
+      - asset
+      - asset_mint
+      - decimals
+      - pay_to
+      - amount_raw
+      - amount_received_raw
+      - reference
+      - status
+      - required_confirmations
+      - observed_confirmations
+      - expires_at
+      - created_at
+      - updated_at
+      type: object
+    CryptoObserveRequest:
+      additionalProperties: false
+      description: Owner-only live intake, gated behind billing.crypto.live_env. The observation is supplied
+        by the caller, never fabricated.
+      properties:
+        amount_received_raw:
+          description: Observed raw base units (integer).
+          minimum: 0
+          type: integer
+        confirmations:
+          minimum: 0
+          type: integer
+        observed_at:
+          format: date-time
+          type:
+          - string
+          - 'null'
+        tx_signature:
+          minLength: 1
+          type: string
+      required:
+      - tx_signature
+      - amount_received_raw
+      - confirmations
+      type: object
+    CryptoObserveResponse:
+      properties:
+        invoice:
+          $ref: '#/components/schemas/CryptoInvoiceView'
+        outcome:
+          enum:
+          - detected
+          - confirmed
+          - underpaid
+          - overpaid
+          - expired
+          type: string
+      required:
+      - outcome
+      - invoice
+      type: object
+    CryptoRoutingRefusal:
+      description: 409 returned BEFORE any durable write when provider=crypto hits the fiat endpoint.
+        Crypto is a separate domain; no fiat record is created and no rate is invented.
+      properties:
+        endpoint:
+          description: The on-chain settlement domain's own endpoint.
+          enum:
+          - /api/saas/crypto/checkout
+          type: string
+        error:
+          enum:
+          - use_crypto_checkout
+          type: string
+        fiat_checkout_id:
+          description: A legacy dangling fiat checkout record, when replaying one; null for a fresh misroute.
+          format: uuid
+          type:
+          - string
+          - 'null'
+        note:
+          type:
+          - string
+          - 'null'
+        reason:
+          type: string
+        requires:
+          description: Frozen-quote fields the crypto endpoint requires (amount_cents, rate_micros).
+          items:
+            type: string
+          type: array
+        settlement_states:
+          items:
+            enum:
+            - awaiting_payment
+            - detected
+            - confirmed
+            - underpaid
+            - overpaid
+            - expired
+            - canceled
+            type: string
+          type: array
+      required:
+      - error
+      - reason
+      - endpoint
+      - requires
+      - settlement_states
+      type: object
+    CryptoSettlementSummary:
+      description: underpaid and expired are terminal and NEVER auto-credited; confirmed credits the linked
+        fiat invoice in the same transaction as the observation.
+      properties:
+        amount_raw:
+          description: Expected raw units as a STRING (avoids JS rounding past 2^53).
+          type: string
+        amount_received_raw:
+          description: Observed raw units as a STRING. Never assumed.
+          type: string
+        confirmed_at:
+          format: date-time
+          type:
+          - string
+          - 'null'
+        detected_at:
+          format: date-time
+          type:
+          - string
+          - 'null'
+        expires_at:
+          format: date-time
+          type: string
+        linked_settlements:
+          description: How many crypto invoices link to this fiat invoice; the newest is shown.
+          minimum: 1
+          type: integer
+        note:
+          description: Human explanation for non-credit states (underpaid/expired/overpaid).
+          type:
+          - string
+          - 'null'
+        observed_confirmations:
+          minimum: 0
+          type: integer
+        reference:
+          type: string
+        required_confirmations:
+          minimum: 1
+          type: integer
+        status:
+          enum:
+          - awaiting_payment
+          - detected
+          - confirmed
+          - underpaid
+          - overpaid
+          - expired
+          - canceled
+          type: string
+        tx_signature:
+          type:
+          - string
+          - 'null'
+      required:
+      - status
+      - amount_raw
+      - amount_received_raw
+      - required_confirmations
+      - observed_confirmations
+      - expires_at
+      - reference
+      - linked_settlements
+      type: object
     CustodyHealth:
       properties:
         checked_at:
@@ -921,6 +1265,12 @@ components:
           type: integer
         amount_paid_cents:
           type: integer
+        crypto_settlement:
+          description: Newest linked on-chain settlement (A105), or null when none exists. Surfaces underpaid/expired
+            terminal non-credit states. Tenant-scoped; never a cross-tenant oracle.
+          oneOf:
+          - $ref: '#/components/schemas/CryptoSettlementSummary'
+          - type: 'null'
         currency:
           pattern: ^[a-z]{3}$
           type: string
@@ -950,6 +1300,7 @@ components:
           - manual
           - stripe
           - paddle
+          - crypto
           type: string
         provider_invoice_id:
           type:
@@ -1004,6 +1355,66 @@ components:
       - discarded_pending_events
       - seen_findings
       - reason
+      type: object
+    MarketCandle:
+      description: One persisted 0083 bucket. Integer money only.
+      properties:
+        bucket_start_ms:
+          type: integer
+        close_micros:
+          type: integer
+        correction_count:
+          type: integer
+        first_trade_ts_ms:
+          type:
+          - integer
+          - 'null'
+        high_micros:
+          type: integer
+        is_gap_fill:
+          type: boolean
+        last_trade_ts_ms:
+          type:
+          - integer
+          - 'null'
+        low_micros:
+          type: integer
+        mint:
+          type: string
+        open_micros:
+          type: integer
+        source:
+          type: string
+        timeframe:
+          enum:
+          - 1s
+          - 1m
+          - 5m
+          - 1h
+          type: string
+        trade_count:
+          type: integer
+        updated_at_ms:
+          type: integer
+        volume_base_raw:
+          type: integer
+        volume_quote_micros:
+          type: integer
+      required:
+      - mint
+      - timeframe
+      - bucket_start_ms
+      - open_micros
+      - high_micros
+      - low_micros
+      - close_micros
+      - volume_base_raw
+      - volume_quote_micros
+      - trade_count
+      - is_gap_fill
+      - source
+      - correction_count
+      - updated_at_ms
       type: object
     MarketTicker:
       properties:
@@ -1605,6 +2016,30 @@ components:
       - provider_type
       - status
       type: object
+    StopTrackingResult:
+      properties:
+        enabled:
+          enum:
+          - false
+          type: boolean
+        note:
+          type: string
+        organization_id:
+          format: uuid
+          type: string
+        retained:
+          description: The row, provenance and cursor are kept.
+          enum:
+          - true
+          type: boolean
+        wallet:
+          type: string
+      required:
+      - organization_id
+      - wallet
+      - enabled
+      - retained
+      type: object
     StrategyRecord:
       properties:
         created_at:
@@ -1668,6 +2103,134 @@ components:
       - email
       - role
       type: object
+    TokenDetail:
+      properties:
+        as_of_ms:
+          type: integer
+        holders:
+          $ref: '#/components/schemas/TokenObservationBlock'
+        market:
+          $ref: '#/components/schemas/TokenMarketBlock'
+        max_age_secs:
+          type: integer
+        mint:
+          type: string
+        note:
+          type: string
+        organization_id:
+          format: uuid
+          type: string
+        position:
+          $ref: '#/components/schemas/TokenPositionBlock'
+        risk:
+          $ref: '#/components/schemas/TokenObservationBlock'
+      required:
+      - organization_id
+      - mint
+      - as_of_ms
+      - max_age_secs
+      - market
+      - position
+      - holders
+      - risk
+      type: object
+    TokenMarketBlock:
+      description: Either exact integer figures with provenance, or an explicit refusal. Never a zero
+        price.
+      properties:
+        age_ms:
+          type: integer
+        as_of_ms:
+          type: integer
+        bucket_start_ms:
+          type: integer
+        max_age_ms:
+          type: integer
+        price_micros:
+          description: Quote MICROS per whole base token.
+          type: integer
+        reason:
+          enum:
+          - no_persisted_candle
+          - gap_or_zero_trade_bucket
+          - stale_observation
+          - cached_figures_disabled
+          type: string
+        source:
+          type: string
+        status:
+          enum:
+          - ok
+          - unavailable
+          type: string
+        timeframe:
+          type: string
+        trade_count:
+          type: integer
+      required:
+      - status
+      type: object
+    TokenObservationBlock:
+      description: Holder concentration or an external risk verdict. `unavailable` is neither zero nor
+        a pass.
+      properties:
+        as_of_ms:
+          type: integer
+        detail:
+          type: string
+        excluded_accounts:
+          type: integer
+        labels:
+          items:
+            type: string
+          type: array
+        provider:
+          type: string
+        reason:
+          enum:
+          - no_observation_source_attached
+          type: string
+        sampled_accounts:
+          type: integer
+        source:
+          type: string
+        status:
+          enum:
+          - ok
+          - unavailable
+          type: string
+        top_holder_bps:
+          type: integer
+        top_ten_bps:
+          type: integer
+        total_supply_raw:
+          type: integer
+        verdict:
+          type: string
+      required:
+      - status
+      type: object
+    TokenPositionBlock:
+      properties:
+        note:
+          type: string
+        position:
+          description: The tenant's own positions row, unmodified.
+          type:
+          - object
+          - 'null'
+        source:
+          enum:
+          - positions
+          type: string
+        status:
+          enum:
+          - ok
+          - absent
+          type: string
+      required:
+      - status
+      type: object
     TotpEnrollment:
       properties:
         backup_codes:
@@ -1713,6 +2276,148 @@ components:
       - device_id
       - verified
       - session_promoted
+      type: object
+    TrackWalletRequest:
+      properties:
+        label:
+          maxLength: 128
+          type: string
+        notes:
+          maxLength: 1024
+          type: string
+        wallet:
+          description: Public base58 Solana address.
+          type: string
+      required:
+      - wallet
+      type: object
+    TrackedWallet:
+      description: One 0084 watch-list row. There is no field that could carry key material.
+      properties:
+        created_at:
+          format: date-time
+          type: string
+        cursor:
+          description: null = never observed, NOT slot 0.
+          oneOf:
+          - $ref: '#/components/schemas/WalletReplayCursor'
+          - type: 'null'
+        enabled:
+          type: boolean
+        label:
+          type:
+          - string
+          - 'null'
+        notes:
+          type:
+          - string
+          - 'null'
+        source:
+          enum:
+          - manual
+          - import
+          - discovery
+          type: string
+        updated_at:
+          format: date-time
+          type: string
+        wallet:
+          description: Public base58 address.
+          type: string
+      required:
+      - wallet
+      - enabled
+      - source
+      - created_at
+      - updated_at
+      type: object
+    TrackedWalletActivity:
+      properties:
+        count:
+          type: integer
+        events:
+          description: This tenant's own copy_events rows.
+          items:
+            type: object
+          type: array
+        lifecycle:
+          items:
+            type: object
+          type: array
+        limit:
+          type: integer
+        note:
+          type: string
+        organization_id:
+          format: uuid
+          type: string
+        source:
+          enum:
+          - copy_events
+          type: string
+        wallet:
+          type: string
+      required:
+      - organization_id
+      - wallet
+      - limit
+      - count
+      - events
+      - lifecycle
+      - source
+      type: object
+    TrackedWalletList:
+      properties:
+        count:
+          type: integer
+        items:
+          items:
+            $ref: '#/components/schemas/TrackedWallet'
+          type: array
+        note:
+          type: string
+        organization_id:
+          format: uuid
+          type: string
+        source:
+          enum:
+          - wallet_tracker
+          type: string
+      required:
+      - organization_id
+      - count
+      - items
+      - source
+      type: object
+    TrackedWalletWrite:
+      properties:
+        organization_id:
+          format: uuid
+          type: string
+        outcome:
+          enum:
+          - inserted
+          - updated
+          type: string
+        wallet:
+          oneOf:
+          - $ref: '#/components/schemas/TrackedWallet'
+          - type: 'null'
+      required:
+      - organization_id
+      - wallet
+      type: object
+    UpdateTrackedWalletRequest:
+      description: Absent fields keep their stored value. At least one field is required.
+      properties:
+        enabled:
+          type: boolean
+        label:
+          maxLength: 128
+          type: string
+        notes:
+          maxLength: 1024
+          type: string
       type: object
     UsageLimits:
       properties:
@@ -1886,6 +2591,22 @@ components:
       - public_address
       - modules
       - created_at
+      type: object
+    WalletReplayCursor:
+      description: Durable feed replay position. PUBLIC chain data only.
+      properties:
+        at:
+          format: date-time
+          type: string
+        signature:
+          type: string
+        slot:
+          minimum: 0
+          type: integer
+      required:
+      - signature
+      - slot
+      - at
       type: object
     WebhookAck:
       properties:
@@ -3185,6 +3906,46 @@ paths:
           $ref: '#/components/schemas/Error'
         '429':
           $ref: '#/components/schemas/Error'
+        '503':
+          content:
+            application/json:
+              schema:
+                properties:
+                  action:
+                    enum:
+                    - enable
+                    - disable
+                    type: string
+                  applied:
+                    description: false = definitively not applied; null = outcome uncertain (may have
+                      committed).
+                    type:
+                    - boolean
+                    - 'null'
+                  detail:
+                    type: string
+                  error:
+                    enum:
+                    - module_control_store_unavailable
+                    type: string
+                  module:
+                    type: string
+                  outcome:
+                    enum:
+                    - not_applied
+                    - uncertain
+                    type: string
+                required:
+                - error
+                - module
+                - action
+                - applied
+                - outcome
+                - detail
+                type: object
+          description: Authoritative control store unavailable; the action was not confirmed applied.
+            When outcome is 'uncertain', applied is null and the caller must read the module's authoritative
+            state and reconcile before retrying.
       security:
       - bearerAuth: []
       summary: Disable a specific bot module runtime.
@@ -3225,6 +3986,46 @@ paths:
           $ref: '#/components/schemas/Error'
         '429':
           $ref: '#/components/schemas/Error'
+        '503':
+          content:
+            application/json:
+              schema:
+                properties:
+                  action:
+                    enum:
+                    - enable
+                    - disable
+                    type: string
+                  applied:
+                    description: false = definitively not applied; null = outcome uncertain (may have
+                      committed).
+                    type:
+                    - boolean
+                    - 'null'
+                  detail:
+                    type: string
+                  error:
+                    enum:
+                    - module_control_store_unavailable
+                    type: string
+                  module:
+                    type: string
+                  outcome:
+                    enum:
+                    - not_applied
+                    - uncertain
+                    type: string
+                required:
+                - error
+                - module
+                - action
+                - applied
+                - outcome
+                - detail
+                type: object
+          description: Authoritative control store unavailable; the action was not confirmed applied.
+            When outcome is 'uncertain', applied is null and the caller must read the module's authoritative
+            state and reconcile before retrying.
       security:
       - bearerAuth: []
       summary: Enable a specific bot module runtime.
@@ -3926,7 +4727,12 @@ paths:
         '403':
           $ref: '#/components/schemas/Error'
         '409':
-          $ref: '#/components/schemas/Error'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CryptoRoutingRefusal'
+          description: provider=crypto is routed to the on-chain settlement domain; no fiat record is
+            written.
       security:
       - bearerAuth: []
       summary: Create a provider-neutral checkout session for the caller's own tenant. Price authority
@@ -3972,6 +4778,203 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
+      tags:
+      - billing
+  /api/saas/crypto/checkout:
+    post:
+      operationId: saas.cryptoCheckout
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CryptoCheckoutRequest'
+        required: true
+      responses:
+        '201':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CryptoInvoiceView'
+          description: Frozen crypto quote persisted (awaiting_payment).
+        '400':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          description: Bad quote input (zero/overflow/invalid rate or decimals).
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          description: Crypto settlement is disabled.
+        '503':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          description: Adapter unverified or storage unavailable.
+      security:
+      - bearerAuth: []
+      tags:
+      - billing
+  /api/saas/crypto/invoices:
+    get:
+      operationId: saas.listCryptoInvoices
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CryptoInvoiceList'
+          description: Tenant-scoped crypto invoices (bounded).
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          description: Storage unavailable.
+      security:
+      - bearerAuth: []
+      tags:
+      - billing
+  /api/saas/crypto/invoices/{id}:
+    get:
+      operationId: saas.getCryptoInvoice
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CryptoInvoiceView'
+          description: Crypto invoice detail.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          description: Missing or cross-tenant (no existence oracle).
+        '503':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          description: Storage unavailable.
+      security:
+      - bearerAuth: []
+      tags:
+      - billing
+    parameters:
+    - in: path
+      name: id
+      required: true
+      schema:
+        format: uuid
+        type: string
+  /api/saas/crypto/invoices/{id}/cancel:
+    parameters:
+    - in: path
+      name: id
+      required: true
+      schema:
+        format: uuid
+        type: string
+    post:
+      operationId: saas.cancelCryptoInvoice
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CryptoInvoiceView'
+          description: Invoice canceled.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          description: Missing or cross-tenant.
+        '409':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          description: Already in a terminal state.
+        '503':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          description: Storage unavailable.
+      security:
+      - bearerAuth: []
+      tags:
+      - billing
+  /api/saas/crypto/invoices/{id}/observe:
+    parameters:
+    - in: path
+      name: id
+      required: true
+      schema:
+        format: uuid
+        type: string
+    post:
+      operationId: saas.observeCryptoInvoice
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CryptoObserveRequest'
+        required: true
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CryptoObserveResponse'
+          description: Observation applied by the pure state machine (detected/confirmed/underpaid/overpaid/expired).
+        '400':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          description: Malformed observation.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          description: Owner-only and live_env opt-in required.
+        '404':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          description: Missing or cross-tenant.
+        '409':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          description: Already in a terminal state.
+        '503':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          description: Adapter unverified or storage unavailable.
+      security:
+      - bearerAuth: []
       tags:
       - billing
   /api/saas/custody/health:
@@ -5192,6 +6195,97 @@ paths:
         (no account enumeration); 202 means the request was accepted for processing.
       tags:
       - auth
+  /api/saas/platform-revenue:
+    get:
+      description: Platform-operator read of REALIZED revenue totals per surface for one tenant, mode
+        and quote asset. Operator (platform-scope) only; a tenant session is refused. Amounts are integer
+        micros rendered as strings; paper rows are labelled by mode and never presented as live money.
+      operationId: saas.platformRevenueTotals
+      parameters:
+      - in: query
+        name: organization_id
+        required: true
+        schema:
+          format: uuid
+          type: string
+      - in: query
+        name: mode
+        required: true
+        schema:
+          enum:
+          - paper
+          - simulate
+          - live
+          type: string
+      - in: query
+        name: asset
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                type: object
+          description: Per-surface realized totals (fee_micros as a string, row counts).
+        '400':
+          description: Missing/invalid organization, mode or asset.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          description: No database attached or storage error.
+      tags:
+      - billing
+  /api/saas/platform-revenue/export:
+    get:
+      description: Platform-operator CSV of realized revenue rows for one tenant and mode. Bounded by
+        [platform_revenue].csv_max_rows (0 refuses the export); the applied limit and whether it was clamped
+        are returned as x-revenue-row-limit / x-revenue-limit-clamped headers. CSV fields are quoted and
+        spreadsheet-formula prefixes are defanged.
+      operationId: saas.platformRevenueExport
+      parameters:
+      - in: query
+        name: organization_id
+        required: true
+        schema:
+          format: uuid
+          type: string
+      - in: query
+        name: mode
+        required: true
+        schema:
+          enum:
+          - paper
+          - simulate
+          - live
+          type: string
+      - in: query
+        name: limit
+        required: false
+        schema:
+          minimum: 1
+          type: integer
+      responses:
+        '200':
+          content:
+            text/csv:
+              schema:
+                type: string
+          description: CSV document (text/csv).
+        '400':
+          description: Missing/invalid organization or mode, non-positive limit, or export disabled (csv_max_rows
+            = 0).
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          description: No database attached or storage error.
+      tags:
+      - exports
   /api/saas/portfolio:
     get:
       description: Read-only portfolio roll-up for the caller's organization, assembled from the trading
@@ -6775,12 +7869,44 @@ paths:
       - tenant
   /api/tenant/copy/controls:
     post:
-      description: Copy-trading control actions (start/stop/pause). Refusals use stable error kinds.
+      description: 'Copy-trading control actions (start/stop/pause). Refusals use stable error kinds.
+        Tenant-level enablement of your own organization (runtime lifecycle stays runtime-owned and fenced).
+        Supply an idempotency token to make a retry safe: the first request claims (organization, module,
+        token) in tenant_module_control_idempotency (0090) and records its outcome; a retry replays that
+        outcome without writing again. Every response carries an authoritative READ-BACK (control_result.read_back)
+        rather than an echo of the intent.'
       operationId: tenant.copyControls
+      parameters:
+      - description: 1-128 visible ASCII characters, no spaces or control characters. Wins over the body's
+          idempotency_key. A malformed token is refused with 400, never ignored.
+        in: header
+        name: Idempotency-Key
+        required: false
+        schema:
+          maxLength: 128
+          minLength: 1
+          type: string
       requestBody:
         content:
           application/json:
             schema:
+              properties:
+                action:
+                  enum:
+                  - enable
+                  - disable
+                  type: string
+                idempotency_key:
+                  description: Body alternative to the Idempotency-Key header.
+                  maxLength: 128
+                  minLength: 1
+                  type: string
+                reason:
+                  description: Required in practice for a disable; refused on an enable unless empty.
+                  maxLength: 280
+                  type: string
+              required:
+              - action
               type: object
         required: true
       responses:
@@ -6788,12 +7914,246 @@ paths:
           content:
             application/json:
               schema:
+                properties:
+                  control_result:
+                    properties:
+                      action:
+                        enum:
+                        - enable
+                        - disable
+                        type: string
+                      applied:
+                        description: null means the outcome is UNCERTAIN (GAP 124), never false-by-assumption.
+                        type:
+                        - boolean
+                        - 'null'
+                      confirmed:
+                        description: The authoritative read-back matched the requested outcome.
+                        type: boolean
+                      detail:
+                        type: string
+                      idempotency:
+                        properties:
+                          durable:
+                            description: 'false means no database is attached: the token is process-local
+                              and does not survive a restart or reach another replica.'
+                            type: boolean
+                          recorded:
+                            description: Present and false only when the action applied but its outcome
+                              could not be recorded for replay.
+                            type: boolean
+                          replayed:
+                            type: boolean
+                          token:
+                            type:
+                            - string
+                            - 'null'
+                        type: object
+                      read_back:
+                        properties:
+                          error:
+                            type:
+                            - string
+                            - 'null'
+                          source:
+                            enum:
+                            - authoritative
+                            type: string
+                          state:
+                            enum:
+                            - enabled
+                            - disabled
+                            - unknown
+                            type: string
+                          verified:
+                            type: boolean
+                          version:
+                            format: int64
+                            type:
+                            - integer
+                            - 'null'
+                        required:
+                        - verified
+                        - state
+                        - source
+                        type: object
+                      reason:
+                        type: string
+                      updated_at:
+                        format: date-time
+                        type: string
+                      updated_by:
+                        type: string
+                      version:
+                        format: int64
+                        type: integer
+                    required:
+                    - action
+                    - applied
+                    type: object
+                  control_state_error:
+                    type:
+                    - string
+                    - 'null'
+                  controls:
+                    type: object
+                  effective_state:
+                    enum:
+                    - enabled
+                    - disabled
+                    - unknown
+                    type: string
+                  module:
+                    type: string
+                  organization_id:
+                    format: uuid
+                    type: string
+                  tenant_override:
+                    type:
+                    - object
+                    - 'null'
+                required:
+                - organization_id
+                - module
+                - effective_state
+                - control_result
                 type: object
-          description: The action outcome.
+          description: The module status plus control_result. `applied` says the write committed; `confirmed`
+            says the authoritative read-back agreed with the intent; `idempotency.replayed` says this
+            response is a replay of an earlier action and nothing was written.
+        '400':
+          description: Unknown or missing action, oversized reason, or invalid_idempotency_token.
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
+        '409':
+          description: idempotency_token_reused (same token, different action), idempotency_action_in_flight
+            (outcome not yet known; retry the same request), or module_control_state_changed (the write
+            committed but the authoritative read-back differs).
+        '503':
+          description: 'module_control_store_unavailable. `applied: false` for a definitive rejection;
+            `applied: null` and outcome `uncertain` when the commit outcome is unprovable (GAP 124).'
+      tags:
+      - tenant
+  /api/tenant/copy/discovery:
+    get:
+      description: Ranked PUBLIC realized-PnL leader scorecards (leader_stats, 0085). Read-only proposals;
+        an empty list means no scored leaders yet, never an invented ranking. The refresh/observer that
+        writes these rows is separate.
+      operationId: tenant.listCopyDiscovery
+      parameters:
+      - in: query
+        name: window
+        required: false
+        schema:
+          default: 7d
+          enum:
+          - 7d
+          - 30d
+          - 90d
+          - all
+          type: string
+      - in: query
+        name: method_version
+        required: false
+        schema:
+          type: string
+      - in: query
+        name: limit
+        required: false
+        schema:
+          maximum: 1000
+          minimum: 1
+          type: integer
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                properties:
+                  count:
+                    type: integer
+                  items:
+                    items:
+                      type: object
+                    type: array
+                  method_version:
+                    type: string
+                  note:
+                    type: string
+                  organization_id:
+                    format: uuid
+                    type: string
+                  source:
+                    enum:
+                    - leader_stats
+                    type: string
+                  window:
+                    type: string
+                required:
+                - organization_id
+                - window
+                - method_version
+                - count
+                - items
+                - source
+                type: object
+          description: Ranked scorecards.
+        '400':
+          description: Invalid window or limit.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          description: leader_stats store unavailable.
+      tags:
+      - tenant
+  /api/tenant/copy/discovery/{leader}:
+    get:
+      description: One public leader's persisted realized-PnL scorecard for a window + method version.
+      operationId: tenant.getCopyDiscoveryScorecard
+      parameters:
+      - in: path
+        name: leader
+        required: true
+        schema:
+          type: string
+      - in: query
+        name: window
+        required: false
+        schema:
+          default: 7d
+          enum:
+          - 7d
+          - 30d
+          - 90d
+          - all
+          type: string
+      - in: query
+        name: method_version
+        required: false
+        schema:
+          type: string
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                properties:
+                  scorecard:
+                    type: object
+                required:
+                - scorecard
+                type: object
+          description: The scorecard.
+        '400':
+          description: Invalid window.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: No scorecard for this leader/window/method.
+        '503':
+          description: leader_stats store unavailable.
       tags:
       - tenant
   /api/tenant/copy/leaders:
@@ -6862,6 +8222,194 @@ paths:
           $ref: '#/components/responses/Unauthorized'
       tags:
       - tenant
+  /api/tenant/copy/wallets:
+    get:
+      description: Migration 0084 watch list. An entry records provenance and a durable replay cursor;
+        it does NOT enable mirroring and spends nothing. Public addresses only — no key material is representable.
+      operationId: tenant.listTrackedWallets
+      parameters:
+      - in: query
+        name: enabled_only
+        required: false
+        schema:
+          type: boolean
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TrackedWalletList'
+          description: Watch list returned.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          description: Trading data plane unavailable.
+      summary: List the tenant's tracked-wallet watch list
+      tags:
+      - Copy Trading
+    post:
+      description: 'Provenance is always `manual` for an HTTP caller. On conflict only label/notes are
+        refreshed: the stored source, enabled flag and replay cursor survive.'
+      operationId: tenant.trackWallet
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TrackWalletRequest'
+        required: true
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TrackedWalletWrite'
+          description: Existing entry refreshed.
+        '201':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TrackedWalletWrite'
+          description: Entry created.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          description: Invalid address, label or notes.
+        '503':
+          description: Trading data plane unavailable.
+      summary: Add or refresh a tracked wallet
+      tags:
+      - Copy Trading
+  /api/tenant/copy/wallets/{wallet}:
+    delete:
+      description: 'Disables the entry. 0084 keeps the row, its provenance and its replay cursor so re-enabling
+        resumes where the feed left off; the response states `retained: true` rather than claiming a deletion.'
+      operationId: tenant.stopTrackingWallet
+      parameters:
+      - in: path
+        name: wallet
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StopTrackingResult'
+          description: Watching stopped; row retained.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: Not on this tenant's watch list.
+        '422':
+          description: Invalid address.
+        '503':
+          description: Trading data plane unavailable.
+      summary: Stop watching a wallet (the row is retained)
+      tags:
+      - Copy Trading
+    get:
+      operationId: tenant.getTrackedWallet
+      parameters:
+      - in: path
+        name: wallet
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TrackedWalletWrite'
+          description: The entry.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: Not on this tenant's watch list.
+        '422':
+          description: Invalid address.
+        '503':
+          description: Trading data plane unavailable.
+      summary: One tracked wallet and its replay cursor
+      tags:
+      - Copy Trading
+    patch:
+      description: An edit never creates a row. Absent fields keep their stored value; provenance and
+        cursor are never rewritten.
+      operationId: tenant.updateTrackedWallet
+      parameters:
+      - in: path
+        name: wallet
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateTrackedWalletRequest'
+        required: true
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TrackedWalletWrite'
+          description: The updated entry.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: Not on this tenant's watch list.
+        '422':
+          description: Invalid patch.
+        '503':
+          description: Trading data plane unavailable.
+      summary: Change label, notes or enabled flag
+      tags:
+      - Copy Trading
+  /api/tenant/copy/wallets/{wallet}/activity:
+    get:
+      description: Reads the tenant's OWN copy_events plus the watch-list lifecycle history. An untracked
+        wallet is 404, not an empty feed. An empty list means nothing was observed — never an invented
+        trade.
+      operationId: tenant.trackedWalletActivity
+      parameters:
+      - in: path
+        name: wallet
+        required: true
+        schema:
+          type: string
+      - in: query
+        name: limit
+        required: false
+        schema:
+          default: 50
+          maximum: 200
+          minimum: 1
+          type: integer
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TrackedWalletActivity'
+          description: Activity feed.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: Not on this tenant's watch list.
+        '422':
+          description: Invalid address or limit.
+        '503':
+          description: Trading data plane unavailable.
+      summary: This tenant's observed copy events for a tracked wallet
+      tags:
+      - Copy Trading
   /api/tenant/dca-schedules:
     get:
       description: This organization's DCA schedules, newest first. Filter with `status`; `limit` 1-200.
@@ -7465,12 +9013,43 @@ paths:
       - tenant
   /api/tenant/polymarket/controls:
     post:
-      description: Polymarket module control actions.
+      description: 'Polymarket module control actions. Tenant-level enablement of your own organization
+        (runtime lifecycle stays runtime-owned and fenced). Supply an idempotency token to make a retry
+        safe: the first request claims (organization, module, token) in tenant_module_control_idempotency
+        (0090) and records its outcome; a retry replays that outcome without writing again. Every response
+        carries an authoritative READ-BACK (control_result.read_back) rather than an echo of the intent.'
       operationId: tenant.polymarketControls
+      parameters:
+      - description: 1-128 visible ASCII characters, no spaces or control characters. Wins over the body's
+          idempotency_key. A malformed token is refused with 400, never ignored.
+        in: header
+        name: Idempotency-Key
+        required: false
+        schema:
+          maxLength: 128
+          minLength: 1
+          type: string
       requestBody:
         content:
           application/json:
             schema:
+              properties:
+                action:
+                  enum:
+                  - enable
+                  - disable
+                  type: string
+                idempotency_key:
+                  description: Body alternative to the Idempotency-Key header.
+                  maxLength: 128
+                  minLength: 1
+                  type: string
+                reason:
+                  description: Required in practice for a disable; refused on an enable unless empty.
+                  maxLength: 280
+                  type: string
+              required:
+              - action
               type: object
         required: true
       responses:
@@ -7478,12 +9057,126 @@ paths:
           content:
             application/json:
               schema:
+                properties:
+                  control_result:
+                    properties:
+                      action:
+                        enum:
+                        - enable
+                        - disable
+                        type: string
+                      applied:
+                        description: null means the outcome is UNCERTAIN (GAP 124), never false-by-assumption.
+                        type:
+                        - boolean
+                        - 'null'
+                      confirmed:
+                        description: The authoritative read-back matched the requested outcome.
+                        type: boolean
+                      detail:
+                        type: string
+                      idempotency:
+                        properties:
+                          durable:
+                            description: 'false means no database is attached: the token is process-local
+                              and does not survive a restart or reach another replica.'
+                            type: boolean
+                          recorded:
+                            description: Present and false only when the action applied but its outcome
+                              could not be recorded for replay.
+                            type: boolean
+                          replayed:
+                            type: boolean
+                          token:
+                            type:
+                            - string
+                            - 'null'
+                        type: object
+                      read_back:
+                        properties:
+                          error:
+                            type:
+                            - string
+                            - 'null'
+                          source:
+                            enum:
+                            - authoritative
+                            type: string
+                          state:
+                            enum:
+                            - enabled
+                            - disabled
+                            - unknown
+                            type: string
+                          verified:
+                            type: boolean
+                          version:
+                            format: int64
+                            type:
+                            - integer
+                            - 'null'
+                        required:
+                        - verified
+                        - state
+                        - source
+                        type: object
+                      reason:
+                        type: string
+                      updated_at:
+                        format: date-time
+                        type: string
+                      updated_by:
+                        type: string
+                      version:
+                        format: int64
+                        type: integer
+                    required:
+                    - action
+                    - applied
+                    type: object
+                  control_state_error:
+                    type:
+                    - string
+                    - 'null'
+                  controls:
+                    type: object
+                  effective_state:
+                    enum:
+                    - enabled
+                    - disabled
+                    - unknown
+                    type: string
+                  module:
+                    type: string
+                  organization_id:
+                    format: uuid
+                    type: string
+                  tenant_override:
+                    type:
+                    - object
+                    - 'null'
+                required:
+                - organization_id
+                - module
+                - effective_state
+                - control_result
                 type: object
-          description: The action outcome.
+          description: The module status plus control_result. `applied` says the write committed; `confirmed`
+            says the authoritative read-back agreed with the intent; `idempotency.replayed` says this
+            response is a replay of an earlier action and nothing was written.
+        '400':
+          description: Unknown or missing action, oversized reason, or invalid_idempotency_token.
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
+        '409':
+          description: idempotency_token_reused (same token, different action), idempotency_action_in_flight
+            (outcome not yet known; retry the same request), or module_control_state_changed (the write
+            committed but the authoritative read-back differs).
+        '503':
+          description: 'module_control_store_unavailable. `applied: false` for a definitive rejection;
+            `applied: null` and outcome `uncertain` when the commit outcome is unprovable (GAP 124).'
       tags:
       - tenant
   /api/tenant/polymarket/fills:
@@ -7735,12 +9428,43 @@ paths:
       - tenant
   /api/tenant/sniper/controls:
     post:
-      description: Sniper module control actions.
+      description: 'Sniper module control actions. Tenant-level enablement of your own organization (runtime
+        lifecycle stays runtime-owned and fenced). Supply an idempotency token to make a retry safe: the
+        first request claims (organization, module, token) in tenant_module_control_idempotency (0090)
+        and records its outcome; a retry replays that outcome without writing again. Every response carries
+        an authoritative READ-BACK (control_result.read_back) rather than an echo of the intent.'
       operationId: tenant.sniperControls
+      parameters:
+      - description: 1-128 visible ASCII characters, no spaces or control characters. Wins over the body's
+          idempotency_key. A malformed token is refused with 400, never ignored.
+        in: header
+        name: Idempotency-Key
+        required: false
+        schema:
+          maxLength: 128
+          minLength: 1
+          type: string
       requestBody:
         content:
           application/json:
             schema:
+              properties:
+                action:
+                  enum:
+                  - enable
+                  - disable
+                  type: string
+                idempotency_key:
+                  description: Body alternative to the Idempotency-Key header.
+                  maxLength: 128
+                  minLength: 1
+                  type: string
+                reason:
+                  description: Required in practice for a disable; refused on an enable unless empty.
+                  maxLength: 280
+                  type: string
+              required:
+              - action
               type: object
         required: true
       responses:
@@ -7748,12 +9472,126 @@ paths:
           content:
             application/json:
               schema:
+                properties:
+                  control_result:
+                    properties:
+                      action:
+                        enum:
+                        - enable
+                        - disable
+                        type: string
+                      applied:
+                        description: null means the outcome is UNCERTAIN (GAP 124), never false-by-assumption.
+                        type:
+                        - boolean
+                        - 'null'
+                      confirmed:
+                        description: The authoritative read-back matched the requested outcome.
+                        type: boolean
+                      detail:
+                        type: string
+                      idempotency:
+                        properties:
+                          durable:
+                            description: 'false means no database is attached: the token is process-local
+                              and does not survive a restart or reach another replica.'
+                            type: boolean
+                          recorded:
+                            description: Present and false only when the action applied but its outcome
+                              could not be recorded for replay.
+                            type: boolean
+                          replayed:
+                            type: boolean
+                          token:
+                            type:
+                            - string
+                            - 'null'
+                        type: object
+                      read_back:
+                        properties:
+                          error:
+                            type:
+                            - string
+                            - 'null'
+                          source:
+                            enum:
+                            - authoritative
+                            type: string
+                          state:
+                            enum:
+                            - enabled
+                            - disabled
+                            - unknown
+                            type: string
+                          verified:
+                            type: boolean
+                          version:
+                            format: int64
+                            type:
+                            - integer
+                            - 'null'
+                        required:
+                        - verified
+                        - state
+                        - source
+                        type: object
+                      reason:
+                        type: string
+                      updated_at:
+                        format: date-time
+                        type: string
+                      updated_by:
+                        type: string
+                      version:
+                        format: int64
+                        type: integer
+                    required:
+                    - action
+                    - applied
+                    type: object
+                  control_state_error:
+                    type:
+                    - string
+                    - 'null'
+                  controls:
+                    type: object
+                  effective_state:
+                    enum:
+                    - enabled
+                    - disabled
+                    - unknown
+                    type: string
+                  module:
+                    type: string
+                  organization_id:
+                    format: uuid
+                    type: string
+                  tenant_override:
+                    type:
+                    - object
+                    - 'null'
+                required:
+                - organization_id
+                - module
+                - effective_state
+                - control_result
                 type: object
-          description: The action outcome.
+          description: The module status plus control_result. `applied` says the write committed; `confirmed`
+            says the authoritative read-back agreed with the intent; `idempotency.replayed` says this
+            response is a replay of an earlier action and nothing was written.
+        '400':
+          description: Unknown or missing action, oversized reason, or invalid_idempotency_token.
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
+        '409':
+          description: idempotency_token_reused (same token, different action), idempotency_action_in_flight
+            (outcome not yet known; retry the same request), or module_control_state_changed (the write
+            committed but the authoritative read-back differs).
+        '503':
+          description: 'module_control_store_unavailable. `applied: false` for a definitive rejection;
+            `applied: null` and outcome `uncertain` when the commit outcome is unprovable (GAP 124).'
       tags:
       - tenant
   /api/tenant/sniper/status:
@@ -8011,6 +9849,99 @@ paths:
           $ref: '#/components/responses/Unauthorized'
       tags:
       - tenant
+  /api/tenant/tokens/{mint}:
+    get:
+      description: Market figures come from the newest REAL persisted 1m bucket (0083) within the freshness
+        bound; a gap-fill or stale bucket is refused with a reason, never served as a price. The position
+        block is the tenant's own row. `holders` and `risk` answer `unavailable` until an observation
+        source is attached — unavailable is neither zero nor a pass. Nothing here places an order.
+      operationId: tenant.getTokenDetail
+      parameters:
+      - in: path
+        name: mint
+        required: true
+        schema:
+          type: string
+      - in: query
+        name: max_age_secs
+        required: false
+        schema:
+          default: 300
+          maximum: 86400
+          minimum: 0
+          type: integer
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TokenDetail'
+          description: The detail card.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          description: Invalid mint or freshness bound.
+        '503':
+          description: Plane or candle store unavailable.
+      summary: Composed read-only token detail card
+      tags:
+      - Market Data
+  /api/tenant/tokens/{mint}/candles:
+    get:
+      description: Public 0083 buckets, oldest to newest, keyset-paged by `before` (exclusive bucket_start_ms).
+        Integer quote micros; a gap bucket is marked `is_gap_fill` and is never evidence of activity.
+      operationId: tenant.getTokenCandles
+      parameters:
+      - in: path
+        name: mint
+        required: true
+        schema:
+          type: string
+      - in: query
+        name: timeframe
+        required: false
+        schema:
+          default: 1m
+          enum:
+          - 1s
+          - 1m
+          - 5m
+          - 1h
+          type: string
+      - in: query
+        name: before
+        required: false
+        schema:
+          minimum: 0
+          type: integer
+      - in: query
+        name: limit
+        required: false
+        schema:
+          default: 200
+          maximum: 1000
+          minimum: 1
+          type: integer
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CandlePage'
+          description: Candle page.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          description: Invalid mint, timeframe, cursor or limit.
+        '503':
+          description: Plane or candle store unavailable.
+      summary: Persisted OHLC buckets for a mint
+      tags:
+      - Market Data
   /api/tenant/trades:
     get:
       description: Trade history across positions.

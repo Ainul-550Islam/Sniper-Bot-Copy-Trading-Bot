@@ -95,71 +95,73 @@ run_category() {
     solana_funded_preflight)
       if [ "${LIVE_SOLANA_FUNDED:-0}" = "1" ] && [ -n "${RPC_URL:-}" ] && [ -n "${SOLANA_KEYPAIR:-}" ]; then
         attempt "$id" "solana_rpc" "1" \
-          'LIVE_SOLANA_FUNDED=1 cargo test -p sniper-suite --test live_funded_preflight -- --ignored --nocapture' \
+          'LIVE_SOLANA_FUNDED=1 cargo test -p sniper-suite --test live_funded_preflight -- --nocapture' \
           -- '[1-9A-HJ-NP-Za-km-z]{32,}'
       else
         not_run "$id" "solana_rpc" \
-          "LIVE_SOLANA_FUNDED=1 RPC_URL=<redacted> SOLANA_KEYPAIR=<redacted> cargo test -p sniper-suite --test live_funded_preflight -- --ignored" \
+          "LIVE_SOLANA_FUNDED=1 RPC_URL=<redacted> SOLANA_KEYPAIR=<redacted> cargo test -p sniper-suite --test live_funded_preflight" \
           "requires LIVE_SOLANA_FUNDED=1 + RPC_URL + funded keypair; read-only balance + rent probe, never trades"
       fi ;;
     pumpfun_buy_sell_roundtrip)
       if [ "${LIVE_PUMPFUN:-0}" = "1" ] && [ -n "${RPC_URL:-}" ] && [ -n "${SOLANA_KEYPAIR:-}" ]; then
         attempt "$id" "pump_fun" "1" \
-          'LIVE_PUMPFUN=1 cargo test -p sniper-suite --test live_pumpfun_roundtrip -- --ignored --nocapture' \
+          'LIVE_PUMPFUN=1 cargo test -p sniper-suite --test live_pumpfun_roundtrip -- --nocapture' \
           -- '[1-9A-HJ-NP-Za-km-z]{64,}'
       else
         not_run "$id" "pump_fun" \
-          "LIVE_PUMPFUN=1 RPC_URL=<redacted> SOLANA_KEYPAIR=<redacted> cargo test -p sniper-suite --test live_pumpfun_roundtrip -- --ignored" \
+          "LIVE_PUMPFUN=1 RPC_URL=<redacted> SOLANA_KEYPAIR=<redacted> cargo test -p sniper-suite --test live_pumpfun_roundtrip" \
           "dust-sized bonding-curve buy+sell on mainnet; requires funded keypair; attestation = both tx signatures"
       fi ;;
     pumpswap_buy_sell_roundtrip)
       if [ "${LIVE_PUMPSWAP:-0}" = "1" ] && [ -n "${RPC_URL:-}" ] && [ -n "${SOLANA_KEYPAIR:-}" ]; then
         attempt "$id" "pump_swap" "1" \
-          'LIVE_PUMPSWAP=1 cargo test -p sniper-suite --test live_pumpswap_roundtrip -- --ignored --nocapture' \
+          'LIVE_PUMPSWAP=1 cargo test -p sniper-suite --test live_pumpswap_roundtrip -- --nocapture' \
           -- '[1-9A-HJ-NP-Za-km-z]{64,}'
       else
         not_run "$id" "pump_swap" \
-          "LIVE_PUMPSWAP=1 RPC_URL=<redacted> SOLANA_KEYPAIR=<redacted> cargo test -p sniper-suite --test live_pumpswap_roundtrip -- --ignored" \
+          "LIVE_PUMPSWAP=1 RPC_URL=<redacted> SOLANA_KEYPAIR=<redacted> cargo test -p sniper-suite --test live_pumpswap_roundtrip" \
           "dust-sized AMM buy+sell post-graduation; requires funded keypair; attestation = both tx signatures"
       fi ;;
     polymarket_order_roundtrip)
-      if [ "${LIVE_POLYMARKET:-0}" = "1" ] && [ -n "${POLYMARKET_API_KEY:-}" ] && [ -n "${POLYMARKET_SECRET:-}" ]; then
+      if [ "${LIVE_POLYMARKET:-0}" = "1" ] && [ -n "${POLYMARKET_API_KEY:-}" ] && [ -n "${POLYMARKET_SECRET:-}" ] \
+         && [ -n "${POLYMARKET_PASSPHRASE:-}" ] && [ -n "${POLYMARKET_PRIVATE_KEY:-}" ] && [ -n "${POLYMARKET_TOKEN_ID:-}" ] \
+         && [ -n "${POLYMARKET_MAKER:-}" ] && [ -n "${POLYMARKET_CLOB_URL:-}" ] && [ -n "${POLYMARKET_EXCHANGE:-}" ]; then
         attempt "$id" "polymarket_clob" "1" \
-          'LIVE_POLYMARKET=1 cargo test -p sniper-suite --test live_polymarket_roundtrip -- --ignored --nocapture' \
+          'LIVE_POLYMARKET=1 cargo test -p sniper-suite --test live_polymarket_roundtrip -- --nocapture' \
           -- '0x[0-9a-fA-F]{8,}'
       else
         not_run "$id" "polymarket_clob" \
-          "LIVE_POLYMARKET=1 POLYMARKET_API_KEY=<redacted> cargo test -p sniper-suite --test live_polymarket_roundtrip -- --ignored" \
+          "LIVE_POLYMARKET=1 POLYMARKET_API_KEY=<redacted> cargo test -p sniper-suite --test live_polymarket_roundtrip" \
           "1-cent limit order place+cancel on CLOB; attestation = order id; requires funded Polygon wallet"
       fi ;;
     stripe_checkout_roundtrip)
       if [ "${LIVE_STRIPE:-0}" = "1" ] && [ -n "${STRIPE_API_KEY:-}" ]; then
         attempt "$id" "stripe" "1" \
-          'LIVE_STRIPE=1 cargo test -p sniper-suite --test live_stripe_contract -- --ignored --nocapture' \
+          'LIVE_STRIPE=1 cargo test -p sniper-suite --test live_billing_contract -- --nocapture' \
           -- 'cs_(test|live)_[A-Za-z0-9]+'
       else
         not_run "$id" "stripe" \
-          "LIVE_STRIPE=1 STRIPE_API_KEY=<redacted> cargo test -p sniper-suite --test live_stripe_contract -- --ignored" \
+          "LIVE_STRIPE=1 STRIPE_API_KEY=<redacted> cargo test -p sniper-suite --test live_billing_contract" \
           "creates+expires a test-mode checkout session; attestation = checkout session id"
       fi ;;
     kms_sign_transit)
       if [ "${LIVE_KMS:-0}" = "1" ] && [ -n "${KMS_KEY_ID:-}" ]; then
         attempt "$id" "aws_kms" "1" \
-          'LIVE_KMS=1 cargo test -p sniper-suite --test live_kms_sign -- --ignored --nocapture' \
+          'LIVE_KMS=1 cargo test -p sniper-suite --test live_custody_contract -- --nocapture' \
           -- '[A-Za-z0-9+/=]{40,}'
       else
         not_run "$id" "aws_kms" \
-          "LIVE_KMS=1 KMS_KEY_ID=<redacted> cargo test -p sniper-suite --test live_kms_sign -- --ignored" \
+          "LIVE_KMS=1 KMS_KEY_ID=<redacted> cargo test -p sniper-suite --test live_custody_contract" \
           "remote sign round-trip; key material never leaves KMS; attestation = signature blob reference"
       fi ;;
     vault_transit)
       if [ "${LIVE_VAULT:-0}" = "1" ] && [ -n "${VAULT_ADDR:-}" ] && [ -n "${VAULT_TOKEN:-}" ]; then
         attempt "$id" "vault" "1" \
-          'LIVE_VAULT=1 cargo test -p sniper-suite --test live_vault_transit -- --ignored --nocapture' \
+          'LIVE_VAULT=1 cargo test -p sniper-suite --test vault_live_transit -- --nocapture' \
           -- 'vault:v[0-9]+:[A-Za-z0-9+/=]+'
       else
         not_run "$id" "vault" \
-          "LIVE_VAULT=1 VAULT_ADDR=<redacted> VAULT_TOKEN=<redacted> cargo test -p sniper-suite --test live_vault_transit -- --ignored" \
+          "LIVE_VAULT=1 VAULT_ADDR=<redacted> VAULT_TOKEN=<redacted> cargo test -p sniper-suite --test vault_live_transit" \
           "transit encrypt+decrypt round-trip; attestation = ciphertext version prefix"
       fi ;;
     deployment_smoke)
@@ -185,11 +187,11 @@ run_category() {
     latency_report)
       if [ "${LIVE_LATENCY:-0}" = "1" ] && [ -n "${RPC_URL:-}" ]; then
         attempt "$id" "solana_rpc" "1" \
-          'LIVE_LATENCY=1 cargo test -p sniper-suite --test live_latency_probe -- --ignored --nocapture' \
+          'LIVE_LATENCY=1 cargo test -p sniper-suite --test live_latency_probe -- --nocapture' \
           -- 'p50_ms=[0-9]+'
       else
         not_run "$id" "solana_rpc" \
-          "LIVE_LATENCY=1 RPC_URL=<redacted> cargo test -p sniper-suite --test live_latency_probe -- --ignored" \
+          "LIVE_LATENCY=1 RPC_URL=<redacted> cargo test -p sniper-suite --test live_latency_probe" \
           "getSlot/getLatestBlockhash round-trip percentiles; no latency claim may be published without a PASSED run"
       fi ;;
     *)

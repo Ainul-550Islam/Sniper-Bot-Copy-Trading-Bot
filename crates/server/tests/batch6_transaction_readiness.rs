@@ -332,9 +332,15 @@ fn all_25_batch6_docs_exist() {
     // never-hand-edited list of every still-open item in
     // GAP-MISSING-FILES.md, so the count of what is left cannot drift from
     // the table it is derived from.
+    // 2026-11-26: 169 -> 182 — batches 19-22 added the telegram panel/menu,
+    // server data-plane, money-path and evidence-index documents. Measured
+    // `ls docs/*.md` on the working tree at d9891d6 + batches 19-22; the
+    // release-manifest docs_files value was re-measured with it. This pin had
+    // not been bumped since 2026-11-09, so the contract test had been failing
+    // unnoticed in every batch that did not run this target.
     assert_eq!(
-        count, 169,
-        "docs/*.md should equal the current document count (169)"
+        count, 182,
+        "docs/*.md should equal the current document count (182)"
     );
 }
 

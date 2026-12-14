@@ -77,6 +77,7 @@ when its limit is `0`.
 | 1 | process-wide kill switch (`AppState::kill_switch`) | `global_kill_switch` | state |
 | 2 | venue kill switch | `venue_kill_switch` | `[global_risk].killed_venues` ∪ runtime switches |
 | 3 | strategy kill switch | `strategy_kill_switch` | `[global_risk].killed_strategies` ∪ runtime switches |
+| 3b | an in-flight entry has lost its durable reservation lease | `reservation_lease_lost` | reservation book |
 | 4 | reference rate present for the request's quote asset AND for every quote asset with open exposure — only when a reference-denominated limit is on | `reference_rate_missing` | `[global_risk.reference_rates]`, book |
 | 5 | `max_open_positions` — open aggregated positions across every module (adding to an already-open aggregated position is not a new position) | `max_open_positions` | book |
 | 6 | `max_order_notional_ref` | `order_notional` | request × rate |
@@ -89,6 +90,54 @@ the same rule the module engine applies to its own positions. Marks come
 from the modules' operational positions (`AppState::marks`, latest
 `last_mark` per symbol); an asset without a module mark uses its last fill
 price.
+
+### 3.0 Entry reservations are renewable leases
+
+An accepted entry consumes aggregate capacity **before** any position or fill
+projection exists. That claim is a reservation: an in-process book entry, and —
+when the store shares reservations across replicas (`DbRiskStore`) — a row in
+`global_risk_entry_reservations` keyed by `(deployment org, reservation_id)`.
+
+The row carries `expires_at`, set from
+`[global_risk].entry_reservation_ttl_secs` (default **300 s**, legal 1..=3600).
+Expiry is the **crash and hang recovery path**: a worker that dies without
+releasing must not hold a slot hostage, and the read purges expired rows.
+
+Expiry alone is not enough, because the entry keeps the guard for its whole
+flight and the flight can outlive the window: `execution.send_retries` (clamped
+1..=5) × `execution.confirm_timeout_ms` (default 60 s, **no upper bound**) reaches
+or exceeds 300 s. A lease that expired mid-flight handed the entry's capacity to
+another replica while the trade could still land.
+
+So the lease is **renewable**, and renewal is **holder-driven**:
+
+* `GlobalRiskReservation::with_heartbeat()` returns a `ReservationHeartbeat` that
+  renews every `ttl/3`. The task holds only a **weak** reference to the lease, so
+  it can never keep a reservation alive on its own; dropping the guard aborts the
+  task and releases the capacity.
+* `RiskStore::renew_entry_reservation(id, expires_at)` is a CAS on a
+  **still-active** row (`… AND expires_at > now()`). A late renewal returns
+  `false` and never resurrects a purged row — by then another replica may already
+  have been admitted against that capacity.
+* All three entry paths hold the heartbeat: sniper (`Approved._reservation`,
+  across the confirmation wait), copy (`process_event`, across the mirror buy's
+  confirmation wait) and Polymarket (`process_signal`, across `POST /order` —
+  **not** across settlement, which polling and the user channel drive).
+
+**Losing the lease fails closed.** A renewal that fails while the lease is still
+held means cluster capacity can no longer be proved, so new entries are refused
+with `reservation_lease_lost` until a renewal succeeds. The in-flight entry is
+not cancelled — its outcome is unknown. The concern is tracked **per
+reservation**: with several entries in flight, a healthy renewal of one does not
+clear the concern raised by another, and a finished entry clears its own.
+
+Metrics: `global_risk_reservation_renewed_total`,
+`global_risk_reservation_renewal_lost_total`.
+
+Proof: `crates/server/tests/global_risk_reservation_renewal_pg.rs` (10 tests over
+real PostgreSQL) and one end-to-end witness per module in
+`crates/module-{sniper,copy,polymarket}/tests/reservation_lease.rs`. See
+`evidence/claim-gate/reservation-lease-batch25-2026-11-26.md`.
 
 ### 3.1 Reference currency and rates
 
@@ -224,4 +273,13 @@ config reload, attribution. Unit tests live next to the code
   never refused by it — reducing exposure is always allowed.
 * Exposure attribution depends on the labels the modules pass; a module that
   passes an empty wallet is attributed to its module name.
+* Reservation renewal is proved with two engines over ONE database in one test
+  binary. There is no multi-process, multi-host or `SIGKILL` proof, and no
+  network partition.
+* The Polymarket reservation ends when `process_signal` returns; a resting
+  order's capacity is **not** reserved across settlement.
+* Renewal has no cap: a holder that keeps renewing keeps the capacity. That is
+  deliberate (the outcome is still unknown), bounded in practice by the RAII
+  guard and the weak heartbeat — but a genuinely leaked guard holds capacity
+  until its process exits.
 * Nothing here has been run against a live venue or a funded wallet.

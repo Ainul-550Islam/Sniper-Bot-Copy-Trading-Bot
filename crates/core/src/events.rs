@@ -2,7 +2,10 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{broadcast, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::Mutex;
+
+use tokio::sync::broadcast;
 
 use crate::models::{BotModule, Position, TokenLaunch, Trade, TradeSource, WalletTrade};
 
@@ -369,11 +372,23 @@ impl SideStr for WalletTrade {
 }
 
 /// A clonable fan-out channel plus a bounded ring buffer of recent events.
+///
+/// Ordering contract: the ring buffer is appended in the SAME order the
+/// events are handed to subscribers, and `recent()` returns that order
+/// (oldest first, newest last). Both the append and the fan-out happen inside
+/// one short synchronous critical section, so two concurrent publishers can
+/// never interleave "subscribers saw A then B" with "the ring recorded B then
+/// A". The lock is a `std` mutex on purpose: it is never held across an await
+/// and `publish` must stay callable from non-async contexts.
 #[derive(Clone)]
 pub struct EventBus {
     tx: broadcast::Sender<Arc<AppEvent>>,
     recent: Arc<Mutex<Vec<Arc<AppEvent>>>>,
     capacity: usize,
+    /// Monotonic count of events accepted by this bus (every publish, whether
+    /// or not anybody was subscribed). Consumers compare their own observed
+    /// count against this to detect that they missed events.
+    published: Arc<AtomicU64>,
 }
 
 impl EventBus {
@@ -385,6 +400,7 @@ impl EventBus {
             tx,
             recent: Arc::new(Mutex::new(Vec::with_capacity(capacity.max(64)))),
             capacity: capacity.max(64),
+            published: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -396,41 +412,65 @@ impl EventBus {
         self.tx.receiver_count()
     }
 
+    /// Total events this bus has accepted, across every publisher.
+    pub fn published_total(&self) -> u64 {
+        self.published.load(AtomicOrdering::SeqCst)
+    }
+
     /// Publish an event. Returns the number of receivers it reached.
-    /// A publish never fails: if nobody is listening the event is simply
-    /// recorded in the ring buffer.
+    /// A publish never fails: if nobody is listening the event is still
+    /// recorded in the ring buffer (the durable consumers read the journal,
+    /// the dashboard reads the ring).
     pub fn publish(&self, event: AppEvent) -> usize {
-        let arc = Arc::new(event);
-        let n = self.tx.send(arc.clone()).unwrap_or(0);
-        let recent = self.recent.clone();
-        let capacity = self.capacity;
-        // `block_on` would deadlock inside the runtime, so push from a task.
-        tokio::spawn(async move {
-            let mut buf = recent.lock().await;
-            buf.push(arc);
-            if buf.len() > capacity {
-                let overflow = buf.len() - capacity;
-                buf.drain(0..overflow);
-            }
-        });
-        n
+        self.record_and_send(event)
     }
 
     /// Synchronous publish for use inside async contexts that must not spawn.
+    ///
+    /// Identical to [`EventBus::publish`], including the ring append: an event
+    /// published here is visible to `recent()` exactly like any other. It used
+    /// to skip the ring, which made the dashboard's "recent events" view
+    /// silently incomplete for every caller on this path.
     pub fn publish_now(&self, event: AppEvent) -> usize {
+        self.record_and_send(event)
+    }
+
+    /// The one publish path: append to the ring and fan out under one lock so
+    /// the two orders can never diverge.
+    fn record_and_send(&self, event: AppEvent) -> usize {
         let arc = Arc::new(event);
-        self.tx.send(arc).unwrap_or(0)
+        let mut buf = self.recent.lock().unwrap_or_else(|e| e.into_inner());
+        buf.push(arc.clone());
+        if buf.len() > self.capacity {
+            let overflow = buf.len() - self.capacity;
+            buf.drain(0..overflow);
+        }
+        self.published.fetch_add(1, AtomicOrdering::SeqCst);
+        // `broadcast::send` is synchronous and non-blocking: it copies the
+        // Arc into each receiver's slot. Holding the ring lock across it is
+        // what makes ring order == delivery order.
+        let n = self.tx.send(arc).unwrap_or(0);
+        drop(buf);
+        n
     }
 
     /// Most recent events, newest last. `limit` caps the returned slice.
     pub async fn recent(&self, limit: usize) -> Vec<AppEvent> {
-        let buf = self.recent.lock().await;
+        let buf = self.recent.lock().unwrap_or_else(|e| e.into_inner());
         let start = buf.len().saturating_sub(limit.max(1));
         buf[start..].iter().map(|e| (**e).clone()).collect()
     }
 
+    /// How many events the ring currently holds (bounded by the capacity).
+    pub fn recent_len(&self) -> usize {
+        self.recent.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
     pub async fn clear_recent(&self) {
-        self.recent.lock().await.clear();
+        self.recent
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 }
 
@@ -506,5 +546,125 @@ mod source_attribution_tests {
             );
             assert_eq!(close.module(), expected, "position close source {source:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod ring_ordering_tests {
+    use super::*;
+
+    fn info(message: &str) -> AppEvent {
+        AppEvent::Info {
+            ts: Utc::now(),
+            module: None,
+            message: message.into(),
+        }
+    }
+
+    fn message_of(e: &AppEvent) -> String {
+        match e {
+            AppEvent::Info { message, .. } => message.clone(),
+            other => panic!("expected Info, got {other:?}"),
+        }
+    }
+
+    /// `publish_now` used to skip the ring entirely, so every event on that
+    /// path was invisible to the dashboard's recent-events view.
+    #[tokio::test]
+    async fn publish_now_is_recorded_in_the_ring_like_publish() {
+        let bus = EventBus::new(64);
+        bus.publish(info("a"));
+        bus.publish_now(info("b"));
+        bus.publish(info("c"));
+        let recent: Vec<String> = bus.recent(10).await.iter().map(message_of).collect();
+        assert_eq!(recent, vec!["a", "b", "c"]);
+        assert_eq!(bus.recent_len(), 3);
+        assert_eq!(bus.published_total(), 3);
+    }
+
+    /// The ring append used to be `tokio::spawn`ed, so the recorded order was
+    /// scheduler-dependent. Sequential publishes must be recorded in order.
+    #[tokio::test]
+    async fn sequential_publishes_keep_their_order_without_yielding() {
+        let bus = EventBus::new(64);
+        for i in 0..32 {
+            bus.publish(info(&format!("e{i}")));
+        }
+        // No yield / no await between publish and read: a spawned append would
+        // still be pending here and the ring would be empty.
+        let recent: Vec<String> = bus.recent(64).await.iter().map(message_of).collect();
+        let expected: Vec<String> = (0..32).map(|i| format!("e{i}")).collect();
+        assert_eq!(recent, expected);
+    }
+
+    /// Under concurrent publishers, subscribers and the ring must agree on
+    /// ONE order. 4 threads × 16 events = 64, which fits both the ring (64)
+    /// and the channel (64 × 4), so nothing lags and the comparison is exact.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_publishers_agree_between_ring_and_subscribers() {
+        let bus = EventBus::new(64);
+        let mut rx = bus.subscribe();
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let mut producers = Vec::new();
+        for t in 0..4 {
+            let bus2 = bus.clone();
+            let b = barrier.clone();
+            producers.push(tokio::task::spawn_blocking(move || {
+                b.wait();
+                for i in 0..16 {
+                    bus2.publish(info(&format!("t{t}-{i}")));
+                }
+            }));
+        }
+        for p in producers {
+            p.await.unwrap();
+        }
+        let mut delivered = Vec::new();
+        while let Ok(e) = rx.try_recv() {
+            delivered.push(message_of(&e));
+        }
+        let ring: Vec<String> = bus.recent(64).await.iter().map(message_of).collect();
+        assert_eq!(delivered.len(), 64, "no event may be lost or lagged here");
+        assert_eq!(
+            ring, delivered,
+            "ring order must equal subscriber delivery order"
+        );
+        // Each producer's own events stay in its own publication order.
+        for t in 0..4 {
+            let own: Vec<&String> = ring
+                .iter()
+                .filter(|m| m.starts_with(&format!("t{t}-")))
+                .collect();
+            let expected: Vec<String> = (0..16).map(|i| format!("t{t}-{i}")).collect();
+            assert_eq!(own.into_iter().cloned().collect::<Vec<String>>(), expected);
+        }
+        assert_eq!(bus.published_total(), 64);
+    }
+
+    #[tokio::test]
+    async fn ring_is_bounded_and_keeps_the_newest() {
+        let bus = EventBus::new(64);
+        for i in 0..200 {
+            bus.publish(info(&format!("e{i}")));
+        }
+        assert_eq!(bus.recent_len(), 64);
+        let recent: Vec<String> = bus.recent(200).await.iter().map(message_of).collect();
+        assert_eq!(recent.len(), 64);
+        assert_eq!(recent.first().map(String::as_str), Some("e136"));
+        assert_eq!(recent.last().map(String::as_str), Some("e199"));
+        assert_eq!(bus.published_total(), 200);
+    }
+
+    /// Publishing with no subscribers still records history and never panics.
+    #[tokio::test]
+    async fn publish_without_subscribers_still_records() {
+        let bus = EventBus::new(64);
+        assert_eq!(bus.receiver_count(), 0);
+        assert_eq!(bus.publish(info("nobody listening")), 0);
+        assert_eq!(bus.recent_len(), 1);
+        bus.clear_recent().await;
+        assert_eq!(bus.recent_len(), 0);
+        // The monotonic counter is not reset by clearing the view.
+        assert_eq!(bus.published_total(), 1);
     }
 }

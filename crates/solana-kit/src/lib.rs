@@ -22,6 +22,7 @@
 //! recently `bonding-curve-v2`). [`layout`] exists so a failing build can be
 //! repaired from a *known-good* transaction instead of by editing code.
 
+pub mod ata_prewarm;
 pub mod cache;
 pub mod confirmed_balances;
 pub mod confirmed_fee;
@@ -36,12 +37,14 @@ pub mod holders;
 pub mod jupiter;
 pub mod landing;
 pub mod layout;
+pub mod nonce;
 pub mod provider;
 pub mod pump;
 pub mod pumpportal;
 pub mod pumpswap;
 pub mod raydium;
 pub mod rpc;
+pub mod shredstream;
 pub mod signer;
 pub mod tenant_broadcast_guard;
 pub mod tenant_signing_context;

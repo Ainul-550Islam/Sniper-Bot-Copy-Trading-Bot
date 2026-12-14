@@ -18,6 +18,51 @@ use super::authorization_chain::{guard, guard_manage, TradingModuleFamily};
 use crate::api::ApiState;
 use bot_core::tenant::OrganizationId;
 
+/// Whether the tenant has at least one active wallet binding whose LATEST
+/// balance is positive (GAP 110).
+///
+/// The latest snapshot is selected PER `(chain, address, asset)` with a
+/// deterministic `ts DESC, id DESC` tie-break — exactly the corrected
+/// balance-chain pattern (`trading_repository::positions::balances`). The
+/// previous shape took `MAX(ts)` per address alone, which conflated chains
+/// and assets and could match several rows tied at the same timestamp. The
+/// funding decision uses the EXACT numeric value, never a float.
+const FUNDED_WALLET_SQL: &str = "SELECT EXISTS (
+     SELECT 1
+       FROM tenant_bindings b
+      WHERE b.organization_id = $1
+        AND b.kind = 'wallet'
+        AND b.active = true
+        AND EXISTS (
+            SELECT 1
+              FROM (
+                  SELECT DISTINCT ON (chain, address, asset)
+                         usd_value_exact, usd_value
+                    FROM balance_snapshots
+                   WHERE organization_id = $1
+                     AND address = b.reference
+                   ORDER BY chain, address, asset, ts DESC, id DESC
+              ) latest
+             WHERE COALESCE(latest.usd_value_exact, latest.usd_value::numeric, 0::numeric) > 0
+        )
+ ) AS value";
+
+/// Whether the tenant has at least one active wallet binding whose latest
+/// per-`(chain, address, asset)` balance is positive. Public so the
+/// real-PostgreSQL harness (`onboarding_funding_pg`) can prove the selection
+/// against seeded snapshots; the onboarding projection is its only caller
+/// in production.
+pub async fn tenant_has_funded_wallet(
+    pool: &sqlx::PgPool,
+    organization_id: OrganizationId,
+) -> Result<bool, sqlx::Error> {
+    let row = sqlx::query(FUNDED_WALLET_SQL)
+        .bind(organization_id.as_uuid())
+        .fetch_one(pool)
+        .await?;
+    Ok(row.get::<bool, _>("value"))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OnboardingStepPayload {
@@ -159,33 +204,8 @@ async fn load_state(
         }
     };
 
-    let funded_wallet = sqlx::query(
-        "SELECT EXISTS (
-             SELECT 1
-               FROM tenant_bindings b
-              WHERE b.organization_id = $1
-                AND b.kind = 'wallet'
-                AND b.active = true
-                AND EXISTS (
-                    SELECT 1
-                      FROM balance_snapshots bs
-                     WHERE bs.organization_id = $1
-                       AND bs.address = b.reference
-                       AND bs.ts = (
-                           SELECT MAX(latest.ts)
-                             FROM balance_snapshots latest
-                            WHERE latest.organization_id = $1
-                              AND latest.address = b.reference
-                       )
-                       AND COALESCE(bs.usd_value_exact::double precision, bs.usd_value, 0.0) > 0.0
-                )
-         ) AS value",
-    )
-    .bind(organization_id.as_uuid())
-    .fetch_one(db.pool())
-    .await;
-    let has_funded_wallet = match funded_wallet {
-        Ok(row) => row.get::<bool, _>("value"),
+    let has_funded_wallet = match tenant_has_funded_wallet(db.pool(), organization_id).await {
+        Ok(value) => value,
         Err(error) => {
             tracing::error!(error = %error, "failed to load onboarding wallet state");
             return Err(error_response(
@@ -354,4 +374,38 @@ pub async fn complete_step(
     }
 
     (StatusCode::OK, Json(current)).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// GAP 110: the funding query must key the latest snapshot per
+    /// `(chain, address, asset)` with a deterministic tie-break and use the
+    /// exact numeric value. This guards against a regression to the old
+    /// `MAX(ts)`-per-address shape that conflated chains/assets and matched
+    /// tied rows, or to a float comparison.
+    #[test]
+    fn funding_query_is_keyed_per_chain_address_asset_and_exact() {
+        let sql = FUNDED_WALLET_SQL;
+        assert!(
+            sql.contains("DISTINCT ON (chain, address, asset)"),
+            "latest snapshot must be selected per (chain, address, asset)"
+        );
+        assert!(
+            sql.contains("ORDER BY chain, address, asset, ts DESC, id DESC"),
+            "a deterministic ts/id tie-break must pick exactly one row per group"
+        );
+        assert!(
+            !sql.contains("MAX("),
+            "the old MAX(ts)-per-address conflation must not return"
+        );
+        assert!(
+            !sql.contains("double precision") && !sql.contains("0.0"),
+            "the funding decision must use exact numeric, not a float"
+        );
+        assert!(sql.contains("usd_value_exact") && sql.contains("::numeric"));
+        // Still tenant-scoped and restricted to active wallet bindings.
+        assert!(sql.contains("b.organization_id = $1") && sql.contains("b.active = true"));
+    }
 }

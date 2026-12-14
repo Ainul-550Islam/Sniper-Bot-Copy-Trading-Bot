@@ -26,15 +26,16 @@
 //! | `pnl_mismatch` | flat on both sides but realized PnL differs beyond tolerance |
 //! | `orphan_accounting_event` | a ledger event names a trade / position / order no module knows |
 //! | `unresolved_financial_event` | an applied event is not yet durably journaled, or a filled order's money never reached the ledger |
+//! | `offsetting_mismatch` | two per-position errors inside ONE aggregate scope cancel out, so the scope total balances while both positions are wrong (A028) |
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::book::PositionBook;
-use super::event::EventKind;
+use super::event::{EventKind, EventSide};
 use super::store::StoredEvent;
 use crate::models::{BotModule, ExecutionMode, Position, Trade, TradeSource, Venue};
 use crate::oms::{Order, OrderStatus};
@@ -60,11 +61,18 @@ pub enum AccountingFindingKind {
     OrphanAccountingEvent,
     /// Applied but not durably journaled.
     UnresolvedFinancialEvent,
+    /// Per-position errors that cancel inside one aggregate scope (A028).
+    ///
+    /// The scope total agrees, so [`AccountingFindingKind::QuantityMismatch`]
+    /// stays silent — yet one position is over-stated and another
+    /// under-stated by the same amount. Netting is not agreement: each
+    /// offending position is reported individually.
+    OffsettingMismatch,
 }
 
 impl AccountingFindingKind {
     /// Every kind, stable order.
-    pub const ALL: [AccountingFindingKind; 8] = [
+    pub const ALL: [AccountingFindingKind; 9] = [
         AccountingFindingKind::MissingLedgerEntry,
         AccountingFindingKind::DuplicateLedgerEntry,
         AccountingFindingKind::PositionMismatch,
@@ -73,6 +81,7 @@ impl AccountingFindingKind {
         AccountingFindingKind::PnlMismatch,
         AccountingFindingKind::OrphanAccountingEvent,
         AccountingFindingKind::UnresolvedFinancialEvent,
+        AccountingFindingKind::OffsettingMismatch,
     ];
 
     /// Stable label.
@@ -86,6 +95,7 @@ impl AccountingFindingKind {
             AccountingFindingKind::PnlMismatch => "pnl_mismatch",
             AccountingFindingKind::OrphanAccountingEvent => "orphan_accounting_event",
             AccountingFindingKind::UnresolvedFinancialEvent => "unresolved_financial_event",
+            AccountingFindingKind::OffsettingMismatch => "offsetting_mismatch",
         }
     }
 
@@ -142,6 +152,24 @@ pub struct AccountingFinding {
 }
 
 impl AccountingFinding {
+    /// Re-key a finding that is about an AGGREGATE scope (wallet + strategy +
+    /// quote asset) instead of a single position / event / trade / order.
+    /// Without this, two wallets' quantity findings for the same asset share
+    /// one deterministic id and the journal keeps only the first — the second
+    /// discrepancy would be invisible.
+    fn with_scope(mut self, scope: &str) -> Self {
+        if scope.is_empty() {
+            return self;
+        }
+        let mut h = Sha256::new();
+        h.update(b"accounting-finding-scope-v1|");
+        h.update(self.finding_id.as_bytes());
+        h.update(b"|");
+        h.update(scope.as_bytes());
+        self.finding_id = format!("acf_{}", &hex::encode(h.finalize())[..32]);
+        self
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn new(
         kind: AccountingFindingKind,
@@ -250,14 +278,48 @@ fn module_of(source: TradeSource) -> BotModule {
     }
 }
 
-/// Aggregation key used to compare quantities: the book aggregates by
-/// wallet and strategy as well, so both sides are summed over those.
+/// Aggregation key used to compare quantities.
+///
+/// The book is keyed by wallet, strategy and quote asset too, so comparing
+/// only (module, venue, asset, mode) summed DIFFERENT wallets and DIFFERENT
+/// quote currencies into one number: a surplus in wallet A hid a deficit in
+/// wallet B, and realized PnL in SOL was compared against PnL in USDC. Both
+/// sides are now compared inside one wallet / strategy / quote scope.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 struct AssetKey {
     module: BotModule,
     venue: Venue,
+    wallet: String,
+    strategy: String,
     asset: String,
+    quote_asset: String,
     mode: ExecutionMode,
+}
+
+impl AssetKey {
+    /// Identity of the aggregate scope, used to keep two scopes' findings
+    /// apart in the journal (see [`AccountingFinding::with_scope`]).
+    fn scope_label(&self) -> String {
+        format!("{}|{}|{}", self.wallet, self.strategy, self.quote_asset)
+    }
+
+    /// Human-readable scope for a finding detail.
+    fn scope_detail(&self) -> String {
+        format!(
+            "wallet={} strategy={} quote={}",
+            if self.wallet.is_empty() {
+                "?"
+            } else {
+                &self.wallet
+            },
+            if self.strategy.is_empty() {
+                "?"
+            } else {
+                &self.strategy
+            },
+            self.quote_asset
+        )
+    }
 }
 
 fn within(tol: QuantityTolerance, expected: f64, actual: f64) -> bool {
@@ -282,6 +344,170 @@ fn fill_id_from_note(note: Option<&str>) -> Option<&str> {
     note?
         .split_whitespace()
         .find_map(|tok| tok.strip_prefix("fill="))
+}
+
+/// Ledger quantity per MODULE POSITION inside one aggregate scope (A028).
+///
+/// The book aggregates by [`AssetKey`]-shaped identity and therefore cannot
+/// separate two module positions that share a wallet / strategy / asset:
+/// `BookPosition::position_ids` is a list, not a split. The inventory EVENTS
+/// do carry `position_id`, so the per-position ledger quantity is derived
+/// from them instead of being guessed from the aggregate row.
+///
+/// The arithmetic mirrors `PositionBook::apply` exactly — same
+/// inventory-moving kinds, same default side, same clamp that stops a sell
+/// from driving quantity negative — so the sum of these per-position
+/// quantities is the aggregate the comparison above already agreed on.
+/// Events are replayed in SLICE order, which is the journal's append order
+/// (`LedgerInner::events`) and therefore the exact order the book applied
+/// them in. Re-sorting by timestamp would reorder same-instant events and
+/// could clamp a sell against the wrong running quantity.
+fn ledger_qty_by_position<'a>(events: &'a [StoredEvent], key: &AssetKey) -> BTreeMap<&'a str, f64> {
+    let ordered: Vec<&StoredEvent> = events
+        .iter()
+        .filter(|e| {
+            let ev = &e.event;
+            ev.kind.moves_inventory()
+                && ev.module == key.module
+                && ev.venue == key.venue
+                && ev.wallet == key.wallet
+                && ev.strategy == key.strategy
+                && ev.asset == key.asset
+                && ev.quote_asset == key.quote_asset
+                && ev.mode == key.mode
+                && ev.position_id.is_some()
+        })
+        .collect();
+    let mut out: BTreeMap<&str, f64> = BTreeMap::new();
+    for e in ordered {
+        let ev = &e.event;
+        // The filter above kept only events carrying a position id; the
+        // guard stays explicit so a future filter change cannot panic here.
+        let pid = match ev.position_id.as_deref() {
+            Some(pid) => pid,
+            None => continue,
+        };
+        let qty = out.entry(pid).or_insert(0.0);
+        match ev.side.unwrap_or(EventSide::Buy) {
+            EventSide::Buy => *qty += ev.quantity,
+            EventSide::Sell => {
+                let q = ev.quantity.min(*qty).max(0.0);
+                *qty = (*qty - q).max(0.0);
+                if *qty <= 1e-12 {
+                    *qty = 0.0;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Offsetting per-position errors inside ONE aggregate scope (A028).
+///
+/// Called only when the scope's TOTAL already agrees: that is exactly the
+/// case where the aggregate comparison is blind. Two positions whose errors
+/// cancel (one over-stated, one under-stated) leave the total untouched, so
+/// nothing was reported and the book looked reconciled while both positions
+/// were wrong.
+///
+/// Reporting rule, deliberately narrow:
+///
+/// * a position is a candidate only when its own module vs ledger quantity
+///   differs beyond tolerance;
+/// * at least TWO candidates are required, and their deltas must cancel
+///   within tolerance — a one-sided error is the aggregate's finding
+///   (`quantity_mismatch`), and reporting it twice would double-count one
+///   fact;
+/// * each offending position gets its OWN finding identity, so the journal
+///   keeps both instead of collapsing them into one row.
+///
+/// This never repairs anything: like every other finding it is `reported`.
+fn offsetting_in_scope(
+    input: &ReconInputs<'_>,
+    key: &AssetKey,
+    tol: QuantityTolerance,
+) -> Vec<AccountingFinding> {
+    // Module side: the same join the aggregate used, so a position is only
+    // compared inside the scope it was actually summed into.
+    let mut module_side: BTreeMap<&str, f64> = BTreeMap::new();
+    for p in input.positions {
+        let joined = input.book.by_position_id(&p.id).next();
+        let (wallet, strategy) = match joined {
+            Some(b) => (b.key.wallet.clone(), b.key.strategy.clone()),
+            None => (String::new(), String::new()),
+        };
+        let scope = AssetKey {
+            module: module_of(p.source),
+            venue: p.venue,
+            wallet,
+            strategy,
+            asset: p.symbol.clone(),
+            quote_asset: p.quote_symbol.clone(),
+            mode: p.mode,
+        };
+        if &scope != key {
+            continue;
+        }
+        let qty = if p.status.is_terminal() {
+            0.0
+        } else {
+            p.qty.max(0.0)
+        };
+        *module_side.entry(p.id.as_str()).or_insert(0.0) += qty;
+    }
+    let ledger_side = ledger_qty_by_position(input.events, key);
+
+    let mut ids: BTreeSet<&str> = module_side.keys().copied().collect();
+    ids.extend(ledger_side.keys().copied());
+    let mut candidates: Vec<(&str, f64, f64, f64)> = Vec::new();
+    for id in ids {
+        let expected = module_side.get(id).copied().unwrap_or(0.0);
+        let actual = ledger_side.get(id).copied().unwrap_or(0.0);
+        if within(tol, expected, actual) {
+            continue;
+        }
+        candidates.push((id, expected, actual, expected - actual));
+    }
+    if candidates.len() < 2 {
+        return Vec::new();
+    }
+    let net: f64 = candidates.iter().map(|(_, _, _, d)| *d).sum();
+    if !within(tol, net, 0.0) {
+        // The errors do not cancel: the aggregate comparison owns this one.
+        return Vec::new();
+    }
+    let counterparts: Vec<&str> = candidates.iter().map(|(id, ..)| *id).collect();
+    candidates
+        .into_iter()
+        .map(|(id, expected, actual, delta)| {
+            AccountingFinding::new(
+                AccountingFindingKind::OffsettingMismatch,
+                Some(key.module),
+                Some(key.venue),
+                Some(key.asset.clone()),
+                Some(id.to_string()),
+                None,
+                None,
+                None,
+                expected,
+                actual,
+                format!(
+                    "offsetting errors in one scope [{}]: position {} module qty {:.8} vs ledger qty {:.8} (delta {:+.8}); {} positions ({}) cancel to net {:+.8}, so the scope total balanced while both sides disagree per position",
+                    key.scope_detail(),
+                    id,
+                    expected,
+                    actual,
+                    delta,
+                    counterparts.len(),
+                    counterparts.join(", "),
+                    net
+                ),
+                input.replica_id,
+                input.now,
+            )
+            .with_scope(&key.scope_label())
+        })
+        .collect()
 }
 
 /// Run one reconciliation over snapshots. Deterministic: same inputs, same
@@ -531,10 +757,46 @@ pub fn reconcile(input: ReconInputs<'_>) -> Vec<AccountingFinding> {
     //    on both sides.
     let mut module_qty: BTreeMap<AssetKey, (f64, f64, bool)> = BTreeMap::new();
     for p in input.positions {
+        // The module position id is the join key: the ledger is what knows
+        // which wallet and strategy a position belongs to (the module
+        // Position carries neither). A position the ledger has never seen is
+        // already reported above as `position_mismatch`; it is grouped under
+        // an unknown scope and never silently compared against another
+        // wallet's numbers.
+        let joined = input.book.by_position_id(&p.id).next();
+        let (wallet, strategy) = match joined {
+            Some(b) => (b.key.wallet.clone(), b.key.strategy.clone()),
+            None => (String::new(), String::new()),
+        };
+        if let Some(b) = joined {
+            if b.key.quote_asset != p.quote_symbol {
+                out.push(AccountingFinding::new(
+                    AccountingFindingKind::PositionMismatch,
+                    Some(module_of(p.source)),
+                    Some(p.venue),
+                    Some(p.symbol.clone()),
+                    Some(p.id.clone()),
+                    None,
+                    None,
+                    None,
+                    0.0,
+                    0.0,
+                    format!(
+                        "module position {} is quoted in {} but its ledger position is quoted in {} — the two cannot be compared as one amount",
+                        p.id, p.quote_symbol, b.key.quote_asset
+                    ),
+                    input.replica_id,
+                    input.now,
+                ));
+            }
+        }
         let k = AssetKey {
             module: module_of(p.source),
             venue: p.venue,
+            wallet,
+            strategy,
             asset: p.symbol.clone(),
+            quote_asset: p.quote_symbol.clone(),
             mode: p.mode,
         };
         let e = module_qty.entry(k).or_insert((0.0, 0.0, true));
@@ -551,7 +813,10 @@ pub fn reconcile(input: ReconInputs<'_>) -> Vec<AccountingFinding> {
         let k = AssetKey {
             module: b.key.module,
             venue: b.key.venue,
+            wallet: b.key.wallet.clone(),
+            strategy: b.key.strategy.clone(),
             asset: b.key.asset.clone(),
+            quote_asset: b.key.quote_asset.clone(),
             mode: b.key.mode,
         };
         let e = book_qty.entry(k).or_insert((0.0, 0.0, 0.0));
@@ -566,53 +831,66 @@ pub fn reconcile(input: ReconInputs<'_>) -> Vec<AccountingFinding> {
             continue;
         };
         if !within(tol, *mq, *bq) {
-            out.push(AccountingFinding::new(
-                AccountingFindingKind::QuantityMismatch,
-                Some(k.module),
-                Some(k.venue),
-                Some(k.asset.clone()),
-                None,
-                None,
-                None,
-                None,
-                *mq,
-                *bq,
-                format!(
-                    "{} {} {}: module qty {:.8} vs ledger qty {:.8}",
-                    k.module,
-                    k.venue.as_str(),
-                    k.asset,
-                    mq,
-                    bq
-                ),
-                input.replica_id,
-                input.now,
-            ));
+            out.push(
+                AccountingFinding::new(
+                    AccountingFindingKind::QuantityMismatch,
+                    Some(k.module),
+                    Some(k.venue),
+                    Some(k.asset.clone()),
+                    None,
+                    None,
+                    None,
+                    None,
+                    *mq,
+                    *bq,
+                    format!(
+                        "{} {} {} [{}]: module qty {:.8} vs ledger qty {:.8}",
+                        k.module,
+                        k.venue.as_str(),
+                        k.asset,
+                        k.scope_detail(),
+                        mq,
+                        bq
+                    ),
+                    input.replica_id,
+                    input.now,
+                )
+                .with_scope(&k.scope_label()),
+            );
             continue;
         }
+        // A028: the scope total agrees — check that two per-position errors
+        // are not cancelling inside it. Netting is not agreement.
+        for finding in offsetting_in_scope(&input, k, tol) {
+            out.push(finding);
+        }
         if *mflat && *bq <= tol.dust && !within(tol, *mreal, *breal) {
-            out.push(AccountingFinding::new(
-                AccountingFindingKind::PnlMismatch,
-                Some(k.module),
-                Some(k.venue),
-                Some(k.asset.clone()),
-                None,
-                None,
-                None,
-                None,
-                *mreal,
-                *breal,
-                format!(
-                    "{} {} {}: module realized {:.8} vs ledger net realized {:.8}",
-                    k.module,
-                    k.venue.as_str(),
-                    k.asset,
-                    mreal,
-                    breal
-                ),
-                input.replica_id,
-                input.now,
-            ));
+            out.push(
+                AccountingFinding::new(
+                    AccountingFindingKind::PnlMismatch,
+                    Some(k.module),
+                    Some(k.venue),
+                    Some(k.asset.clone()),
+                    None,
+                    None,
+                    None,
+                    None,
+                    *mreal,
+                    *breal,
+                    format!(
+                        "{} {} {} [{}]: module realized {:.8} vs ledger net realized {:.8}",
+                        k.module,
+                        k.venue.as_str(),
+                        k.asset,
+                        k.scope_detail(),
+                        mreal,
+                        breal
+                    ),
+                    input.replica_id,
+                    input.now,
+                )
+                .with_scope(&k.scope_label()),
+            );
         }
     }
 
@@ -694,7 +972,14 @@ mod tests {
     use crate::accounting::event::{fill_event, AccountingEvent, EventSide};
     use crate::models::{PositionSide, PositionStatus};
 
-    fn trade(id: &str, sig: Option<&str>, buy: bool, qty: f64, quote: f64, fee: f64) -> Trade {
+    pub(super) fn trade(
+        id: &str,
+        sig: Option<&str>,
+        buy: bool,
+        qty: f64,
+        quote: f64,
+        fee: f64,
+    ) -> Trade {
         Trade {
             id: id.into(),
             ts: Utc::now(),
@@ -721,7 +1006,7 @@ mod tests {
         }
     }
 
-    fn event(
+    pub(super) fn event(
         trade_id: &str,
         reference: &str,
         side: EventSide,
@@ -752,7 +1037,7 @@ mod tests {
         e
     }
 
-    fn stored(e: &AccountingEvent) -> StoredEvent {
+    pub(super) fn stored(e: &AccountingEvent) -> StoredEvent {
         StoredEvent {
             event_id: e.event_id(),
             event: e.clone(),
@@ -761,7 +1046,13 @@ mod tests {
         }
     }
 
-    fn position(id: &str, qty: f64, cost: f64, realized_quote: f64, open: bool) -> Position {
+    pub(super) fn position(
+        id: &str,
+        qty: f64,
+        cost: f64,
+        realized_quote: f64,
+        open: bool,
+    ) -> Position {
         let mut p = Position::new(
             id.into(),
             TradeSource::Sniper,
@@ -781,7 +1072,7 @@ mod tests {
         p
     }
 
-    fn inputs<'a>(
+    pub(super) fn inputs<'a>(
         positions: &'a [Position],
         trades: &'a [Trade],
         book: &'a PositionBook,
@@ -791,7 +1082,7 @@ mod tests {
         inputs_with(&[], positions, trades, book, events, pending)
     }
 
-    fn inputs_with<'a>(
+    pub(super) fn inputs_with<'a>(
         orders: &'a [Order],
         positions: &'a [Position],
         trades: &'a [Trade],
@@ -1050,5 +1341,344 @@ mod tests {
         for k in AccountingFindingKind::ALL {
             assert_eq!(AccountingFindingKind::parse(k.as_str()), Some(k));
         }
+    }
+}
+
+/// The aggregate comparison must stay inside one wallet / strategy / quote
+/// scope. Summing across wallets let a surplus hide a deficit; summing across
+/// quote assets compared SOL against USDC as if they were the same unit.
+#[cfg(test)]
+mod scope_tests {
+    use super::tests::*;
+    use super::*;
+    use crate::accounting::event::EventSide;
+
+    #[test]
+    fn a_surplus_in_one_wallet_no_longer_hides_a_deficit_in_another() {
+        // Wallet A: module says 150, ledger says 100 (module over-reports 50).
+        // Wallet B: module says 50,  ledger says 100 (module under-reports 50).
+        // Summed, both sides are 200 — the old key reported NOTHING.
+        let mut e_a = event("t-a", "sig-a", EventSide::Buy, 100.0, 1.0, 0.0);
+        e_a.wallet = "wallet-a".into();
+        e_a.position_id = Some("p-a".into());
+        let mut e_b = event("t-b", "sig-b", EventSide::Buy, 100.0, 1.0, 0.0);
+        e_b.wallet = "wallet-b".into();
+        e_b.position_id = Some("p-b".into());
+        let mut book = PositionBook::new();
+        for e in [&e_a, &e_b] {
+            book.apply(e, &e.event_id());
+        }
+        let mut p_a = position("p-a", 150.0, 1.5, 0.0, true);
+        p_a.qty = 150.0;
+        let mut p_b = position("p-b", 50.0, 0.5, 0.0, true);
+        p_b.qty = 50.0;
+        let positions = vec![p_a, p_b];
+        let events = vec![stored(&e_a), stored(&e_b)];
+        let f = reconcile(inputs(&positions, &[], &book, &events, &[]));
+        let qty: Vec<_> = f
+            .iter()
+            .filter(|x| x.kind == AccountingFindingKind::QuantityMismatch)
+            .collect();
+        assert_eq!(qty.len(), 2, "both wallets must be reported: {f:?}");
+        assert!(qty.iter().any(|x| x.detail.contains("wallet=wallet-a")));
+        assert!(qty.iter().any(|x| x.detail.contains("wallet=wallet-b")));
+        assert_ne!(
+            qty[0].finding_id, qty[1].finding_id,
+            "two scopes must not share one journal identity"
+        );
+    }
+
+    #[test]
+    fn realized_pnl_is_never_compared_across_quote_currencies() {
+        // Same mint, two quote currencies, both flat. The ledger only knows
+        // the SOL side; the USDC module PnL must not be compared against it.
+        let mut sol = event("t-sol", "sig-sol", EventSide::Buy, 100.0, 1.0, 0.0);
+        sol.position_id = Some("p-sol".into());
+        let mut book = PositionBook::new();
+        book.apply(&sol, &sol.event_id());
+        let mut p_sol = position("p-sol", 0.0, 0.0, 0.0, false);
+        p_sol.qty = 0.0;
+        let mut p_usdc = position("p-usdc", 0.0, 0.0, 0.0, false);
+        p_usdc.quote_symbol = "USDC".into();
+        p_usdc.realized_quote = 250.0;
+        p_usdc.realized_pnl_quote = Some(250.0);
+        let positions = vec![p_sol, p_usdc];
+        let events = vec![stored(&sol)];
+        let f = reconcile(inputs(&positions, &[], &book, &events, &[]));
+        assert!(
+            !f.iter()
+                .any(|x| x.kind == AccountingFindingKind::PnlMismatch),
+            "USDC PnL must not be compared with a SOL ledger position: {f:?}"
+        );
+    }
+
+    #[test]
+    fn a_quote_currency_disagreement_is_reported_as_a_position_mismatch() {
+        let mut e = event("t-1", "sig-1", EventSide::Buy, 100.0, 1.0, 0.0);
+        e.position_id = Some("p-1".into());
+        let mut book = PositionBook::new();
+        book.apply(&e, &e.event_id());
+        let mut p = position("p-1", 100.0, 1.0, 0.0, true);
+        p.quote_symbol = "USDC".into();
+        let positions = vec![p];
+        let events = vec![stored(&e)];
+        let f = reconcile(inputs(&positions, &[], &book, &events, &[]));
+        let mismatch = f
+            .iter()
+            .find(|x| x.kind == AccountingFindingKind::PositionMismatch)
+            .expect("the quote disagreement must be reported");
+        assert!(mismatch.detail.contains("USDC"), "{}", mismatch.detail);
+        assert!(mismatch.detail.contains("SOL"), "{}", mismatch.detail);
+    }
+
+    #[test]
+    fn an_in_sync_single_wallet_still_produces_no_findings() {
+        let e = event("t-1", "sig-1", EventSide::Buy, 100.0, 1.0, 0.0);
+        let mut book = PositionBook::new();
+        book.apply(&e, &e.event_id());
+        let positions = vec![position("p-1", 100.0, 1.0, 0.0, true)];
+        let events = vec![stored(&e)];
+        let f = reconcile(inputs(&positions, &[], &book, &events, &[]));
+        assert!(f.is_empty(), "{f:?}");
+    }
+
+    #[test]
+    fn strategy_scopes_are_compared_separately_too() {
+        let mut e_a = event("t-a", "sig-a", EventSide::Buy, 100.0, 1.0, 0.0);
+        e_a.strategy = "sniper".into();
+        e_a.position_id = Some("p-a".into());
+        let mut e_b = event("t-b", "sig-b", EventSide::Buy, 100.0, 1.0, 0.0);
+        e_b.strategy = "copy:leader-x".into();
+        e_b.position_id = Some("p-b".into());
+        let mut book = PositionBook::new();
+        for e in [&e_a, &e_b] {
+            book.apply(e, &e.event_id());
+        }
+        let mut p_a = position("p-a", 120.0, 1.2, 0.0, true);
+        p_a.qty = 120.0;
+        let mut p_b = position("p-b", 80.0, 0.8, 0.0, true);
+        p_b.qty = 80.0;
+        let positions = vec![p_a, p_b];
+        let events = vec![stored(&e_a), stored(&e_b)];
+        let f = reconcile(inputs(&positions, &[], &book, &events, &[]));
+        let qty: Vec<_> = f
+            .iter()
+            .filter(|x| x.kind == AccountingFindingKind::QuantityMismatch)
+            .collect();
+        assert_eq!(qty.len(), 2, "{f:?}");
+        assert!(qty.iter().any(|x| x.detail.contains("strategy=sniper")));
+        assert!(qty
+            .iter()
+            .any(|x| x.detail.contains("strategy=copy:leader-x")));
+    }
+}
+
+/// A028: errors that CANCEL inside one aggregate scope.
+///
+/// The scope tests above prove two different wallets are no longer summed
+/// into one number. These tests cover the remaining blind spot: two module
+/// positions inside the SAME wallet / strategy / quote scope whose errors
+/// are equal and opposite. The scope total agrees, so the aggregate
+/// comparison is silent — and before this check nothing at all was reported
+/// while both positions were wrong.
+#[cfg(test)]
+mod offsetting_tests {
+    use super::tests::*;
+    use super::*;
+    use crate::accounting::event::EventSide;
+
+    /// Two ledger positions in ONE scope: `p-a` 100 and `p-b` 100.
+    fn two_legger_positions() -> (PositionBook, Vec<StoredEvent>) {
+        let mut e_a = event("t-a", "sig-a", EventSide::Buy, 100.0, 1.0, 0.0);
+        e_a.position_id = Some("p-a".into());
+        let mut e_b = event("t-b", "sig-b", EventSide::Buy, 100.0, 1.0, 0.0);
+        e_b.position_id = Some("p-b".into());
+        let mut book = PositionBook::new();
+        for e in [&e_a, &e_b] {
+            book.apply(e, &e.event_id());
+        }
+        (book, vec![stored(&e_a), stored(&e_b)])
+    }
+
+    fn offsetting(f: &[AccountingFinding]) -> Vec<&AccountingFinding> {
+        f.iter()
+            .filter(|x| x.kind == AccountingFindingKind::OffsettingMismatch)
+            .collect()
+    }
+
+    #[test]
+    fn two_positions_whose_errors_cancel_are_both_flagged() {
+        let (book, events) = two_legger_positions();
+        // Module: p-a over-states by 50, p-b under-states by 50. Scope total
+        // is 200 on both sides, so `quantity_mismatch` cannot see this.
+        let positions = vec![
+            position("p-a", 150.0, 1.5, 0.0, true),
+            position("p-b", 50.0, 0.5, 0.0, true),
+        ];
+        let f = reconcile(inputs(&positions, &[], &book, &events, &[]));
+        assert!(
+            !f.iter()
+                .any(|x| x.kind == AccountingFindingKind::QuantityMismatch),
+            "the scope total agrees, so the aggregate check must stay silent: {f:?}"
+        );
+        let off = offsetting(&f);
+        assert_eq!(
+            off.len(),
+            2,
+            "both offending positions must be reported: {f:?}"
+        );
+        assert!(off.iter().any(|x| x.position_id.as_deref() == Some("p-a")));
+        assert!(off.iter().any(|x| x.position_id.as_deref() == Some("p-b")));
+        assert_ne!(
+            off[0].finding_id, off[1].finding_id,
+            "two positions must not collapse into one journal identity"
+        );
+        for x in &off {
+            assert!(
+                x.detail.contains("p-a") && x.detail.contains("p-b"),
+                "{}",
+                x.detail
+            );
+            assert!(x.detail.contains("wallet=w"), "{}", x.detail);
+            assert_eq!(x.action, "reported", "reconcile never repairs");
+        }
+        let a = off
+            .iter()
+            .find(|x| x.position_id.as_deref() == Some("p-a"))
+            .unwrap();
+        assert_eq!(a.expected, 150.0);
+        assert_eq!(a.actual, 100.0);
+    }
+
+    #[test]
+    fn a_one_sided_error_is_left_to_the_aggregate_check() {
+        let (book, events) = two_legger_positions();
+        // Only p-a is wrong: the scope total is 250 vs 200, so the aggregate
+        // owns this finding. Reporting it again per position would
+        // double-count one fact.
+        let positions = vec![
+            position("p-a", 150.0, 1.5, 0.0, true),
+            position("p-b", 100.0, 1.0, 0.0, true),
+        ];
+        let f = reconcile(inputs(&positions, &[], &book, &events, &[]));
+        assert!(
+            f.iter()
+                .any(|x| x.kind == AccountingFindingKind::QuantityMismatch),
+            "{f:?}"
+        );
+        assert!(offsetting(&f).is_empty(), "{f:?}");
+    }
+
+    #[test]
+    fn errors_that_do_not_cancel_are_not_double_reported() {
+        let (book, events) = two_legger_positions();
+        // +50 and -20 do not cancel: net +30. The aggregate comparison
+        // reports the scope once; the offsetting check must not add rows.
+        let positions = vec![
+            position("p-a", 150.0, 1.5, 0.0, true),
+            position("p-b", 80.0, 0.8, 0.0, true),
+        ];
+        let f = reconcile(inputs(&positions, &[], &book, &events, &[]));
+        assert!(offsetting(&f).is_empty(), "{f:?}");
+        assert_eq!(
+            f.iter()
+                .filter(|x| x.kind == AccountingFindingKind::QuantityMismatch)
+                .count(),
+            1,
+            "{f:?}"
+        );
+    }
+
+    #[test]
+    fn an_in_sync_scope_produces_no_offsetting_findings() {
+        let (book, events) = two_legger_positions();
+        let positions = vec![
+            position("p-a", 100.0, 1.0, 0.0, true),
+            position("p-b", 100.0, 1.0, 0.0, true),
+        ];
+        let f = reconcile(inputs(&positions, &[], &book, &events, &[]));
+        assert!(f.is_empty(), "{f:?}");
+    }
+
+    #[test]
+    fn the_ledger_replay_clamps_an_oversell_exactly_like_the_book() {
+        // p-a bought 100 then sold 150: the book clamps the sell at the
+        // running quantity, so the ledger holds 0 for p-a, not -50. A signed
+        // sum without the clamp would compute a different delta and miss
+        // this cancelling pair.
+        let mut buy = event("t-a", "sig-a", EventSide::Buy, 100.0, 1.0, 0.0);
+        buy.position_id = Some("p-a".into());
+        let mut sell = event("t-a2", "sig-a2", EventSide::Sell, 150.0, 1.5, 0.0);
+        sell.position_id = Some("p-a".into());
+        let mut e_b = event("t-b", "sig-b", EventSide::Buy, 100.0, 1.0, 0.0);
+        e_b.position_id = Some("p-b".into());
+        let mut book = PositionBook::new();
+        for e in [&buy, &sell, &e_b] {
+            book.apply(e, &e.event_id());
+        }
+        let events = vec![stored(&buy), stored(&sell), stored(&e_b)];
+        let positions = vec![
+            position("p-a", 50.0, 0.5, 0.0, true),
+            position("p-b", 50.0, 0.5, 0.0, true),
+        ];
+        let f = reconcile(inputs(&positions, &[], &book, &events, &[]));
+        let off = offsetting(&f);
+        assert_eq!(off.len(), 2, "{f:?}");
+        let a = off
+            .iter()
+            .find(|x| x.position_id.as_deref() == Some("p-a"))
+            .unwrap();
+        assert_eq!(a.actual, 0.0, "the sell must clamp at zero: {}", a.detail);
+    }
+
+    #[test]
+    fn two_wallets_offsetting_pairs_keep_four_distinct_identities() {
+        let mut e_a = event("t-a", "sig-a", EventSide::Buy, 100.0, 1.0, 0.0);
+        e_a.position_id = Some("p-a".into());
+        let mut e_b = event("t-b", "sig-b", EventSide::Buy, 100.0, 1.0, 0.0);
+        e_b.position_id = Some("p-b".into());
+        let mut e_c = event("t-c", "sig-c", EventSide::Buy, 100.0, 1.0, 0.0);
+        e_c.position_id = Some("p-c".into());
+        e_c.wallet = "wallet-b".into();
+        let mut e_d = event("t-d", "sig-d", EventSide::Buy, 100.0, 1.0, 0.0);
+        e_d.position_id = Some("p-d".into());
+        e_d.wallet = "wallet-b".into();
+        let mut book = PositionBook::new();
+        for e in [&e_a, &e_b, &e_c, &e_d] {
+            book.apply(e, &e.event_id());
+        }
+        let events = vec![stored(&e_a), stored(&e_b), stored(&e_c), stored(&e_d)];
+        // A module position carries no wallet of its own: the scope comes
+        // from the ledger position it joins to, so p-c / p-d land in
+        // wallet-b through their position ids.
+        let p_c = position("p-c", 150.0, 1.5, 0.0, true);
+        let p_d = position("p-d", 50.0, 0.5, 0.0, true);
+        let positions = vec![
+            position("p-a", 150.0, 1.5, 0.0, true),
+            position("p-b", 50.0, 0.5, 0.0, true),
+            p_c,
+            p_d,
+        ];
+        let f = reconcile(inputs(&positions, &[], &book, &events, &[]));
+        let off = offsetting(&f);
+        assert_eq!(off.len(), 4, "{f:?}");
+        let ids: HashSet<&str> = off.iter().map(|x| x.finding_id.as_str()).collect();
+        assert_eq!(
+            ids.len(),
+            4,
+            "every position needs its own journal row: {f:?}"
+        );
+    }
+
+    #[test]
+    fn the_new_kind_round_trips_through_its_wire_name() {
+        let kind = AccountingFindingKind::OffsettingMismatch;
+        assert_eq!(kind.as_str(), "offsetting_mismatch");
+        assert_eq!(
+            AccountingFindingKind::parse("offsetting_mismatch"),
+            Some(kind)
+        );
+        assert!(AccountingFindingKind::ALL.contains(&kind));
+        assert_eq!(AccountingFindingKind::ALL.len(), 9);
     }
 }

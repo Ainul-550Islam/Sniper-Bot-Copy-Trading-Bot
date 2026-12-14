@@ -410,6 +410,7 @@ mod tests {
 
     #[test]
     fn base_url_trims_trailing_slashes() {
+        let _env = crate::test_env::PROCESS_ENV.blocking_lock();
         std::env::set_var("TEST_PUBLIC_BASE_URL", "");
         std::env::remove_var("PUBLIC_BASE_URL");
         assert_eq!(public_base_url(), "");

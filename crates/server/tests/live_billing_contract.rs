@@ -13,9 +13,11 @@ use sniper_suite::ops::provider_contract::ProviderStatus;
 
 #[test]
 fn live_billing_requires_explicit_opt_in() {
-    // LIVE_EXTERNAL — should be NOT_RUN without LIVE_BILLING=1
-    // This test is #[ignore] so ordinary `cargo test --workspace` skips it
-    // It will only run with `cargo test --test live_billing_contract -- --ignored --nocapture` and LIVE_BILLING=1
+    // LIVE_EXTERNAL — should be NOT_RUN without LIVE_BILLING=1.
+    // This test is NOT `#[ignore]`d: it runs on every ordinary `cargo test`
+    // and asserts the refusal itself. The live leg needs an operator:
+    //   LIVE_BILLING=1 STRIPE_API_KEY=<secret> \
+    //     cargo test -p sniper-suite --test live_billing_contract -- --nocapture
     if std::env::var("LIVE_BILLING").unwrap_or_default() != "1" {
         let cfg = LiveBillingConfig::stub("stripe", false, false, false);
         let r = LiveBillingContract::check(cfg);

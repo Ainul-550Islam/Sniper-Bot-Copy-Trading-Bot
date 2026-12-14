@@ -55,6 +55,17 @@ pub struct DecisionContext {
     pub marks: HashMap<String, f64>,
 }
 
+/// The configured entry-reservation window, clamped to the validated range.
+/// Config can be installed programmatically, so an out-of-range value must
+/// not become a zero-length (or absurd) reservation.
+async fn cfg_entry_reservation_ttl(config: &RwLock<GlobalRiskConfig>) -> u64 {
+    config
+        .read()
+        .await
+        .entry_reservation_ttl_secs
+        .clamp(1, 3600)
+}
+
 /// How many decisions the engine keeps in memory for the API.
 const RECENT_DECISIONS: usize = 256;
 
@@ -104,6 +115,14 @@ struct ReservationBook {
     /// Serialize aggregate-cap checks through creation of their reservation.
     gate: Mutex<()>,
     entries: std::sync::Mutex<HashMap<String, ReservedEntry>>,
+    /// Reservations whose renewal FAILED while they were still held: the
+    /// durable row is gone or unwritable, so this replica can no longer prove
+    /// cluster-wide capacity. New entries are refused while this set is
+    /// non-empty. Tracked PER RESERVATION, not as one flag: with several
+    /// entries in flight, a healthy renewal of one must not clear the concern
+    /// raised by another. Lives in the book because the heartbeat holds the
+    /// book, not the engine.
+    lost_leases: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 struct ReservationLease {
@@ -111,6 +130,8 @@ struct ReservationLease {
     book: std::sync::Weak<ReservationBook>,
     store: Option<Arc<dyn RiskStore>>,
     released: std::sync::atomic::AtomicBool,
+    /// The configured reservation window; one renewal extends by this much.
+    ttl_secs: u64,
 }
 
 impl std::fmt::Debug for ReservationLease {
@@ -122,6 +143,66 @@ impl std::fmt::Debug for ReservationLease {
 }
 
 impl ReservationLease {
+    /// One renewal step; see [`GlobalRiskReservation::renew`].
+    async fn renew(&self) -> bool {
+        if self.released.load(std::sync::atomic::Ordering::Acquire) {
+            return false;
+        }
+        let expires_at =
+            Utc::now() + chrono::Duration::seconds(i64::try_from(self.ttl_secs).unwrap_or(300));
+        let Some(book) = self.book.upgrade() else {
+            return false;
+        };
+        // Extend the LOCAL view first: this replica must keep counting its own
+        // in-flight entry even if the durable write is about to fail.
+        {
+            let mut entries = book
+                .entries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(entry) = entries.get_mut(&self.id) {
+                entry.expires_at = expires_at;
+            }
+        }
+        let ok = match &self.store {
+            Some(store) => store.renew_entry_reservation(&self.id, expires_at).await,
+            None => true,
+        };
+        if ok {
+            book.lost_leases
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&self.id);
+            crate::obs::metrics::global()
+                .counter(
+                    "global_risk_reservation_renewed_total",
+                    "Entry-risk reservation leases extended by a live holder.",
+                    &[],
+                )
+                .inc();
+        } else if !self.released.load(std::sync::atomic::Ordering::Acquire) {
+            // Lost while still held. Refuse new entries: capacity that another
+            // replica may already have taken cannot be re-reserved here.
+            book.lost_leases
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(self.id.clone());
+            crate::obs::metrics::global()
+                .counter(
+                    "global_risk_reservation_renewal_lost_total",
+                    "Entry-risk reservation renewals that found the durable lease gone or unwritable.",
+                    &[],
+                )
+                .inc();
+            tracing::error!(
+                reservation_id = %self.id,
+                "entry-risk reservation lease lost while the entry is still in flight; \
+                 refusing new entries until a renewal succeeds"
+            );
+        }
+        ok
+    }
+
     async fn release_now(&self) {
         if self
             .released
@@ -131,6 +212,12 @@ impl ReservationLease {
         }
         if let Some(book) = self.book.upgrade() {
             book.entries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&self.id);
+            // This entry is finished: it no longer claims capacity, so its own
+            // lost-lease concern must not block admissions forever.
+            book.lost_leases
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(&self.id);
@@ -151,6 +238,10 @@ impl Drop for ReservationLease {
         }
         if let Some(book) = self.book.upgrade() {
             book.entries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&self.id);
+            book.lost_leases
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(&self.id);
@@ -188,14 +279,116 @@ impl GlobalRiskReservation {
         }
     }
 
-    fn new(id: String, book: &Arc<ReservationBook>, store: Option<Arc<dyn RiskStore>>) -> Self {
+    fn new(
+        id: String,
+        book: &Arc<ReservationBook>,
+        store: Option<Arc<dyn RiskStore>>,
+        ttl_secs: u64,
+    ) -> Self {
         Self {
             _lease: Some(Arc::new(ReservationLease {
                 id,
                 book: Arc::downgrade(book),
                 store,
                 released: std::sync::atomic::AtomicBool::new(false),
+                ttl_secs,
             })),
+        }
+    }
+
+    /// Extend this reservation by one configured window, in the local book
+    /// AND in the durable row.
+    ///
+    /// `false` = the cluster-wide guarantee is LOST (the durable row expired
+    /// and was purged, was released, or could not be written). The caller must
+    /// stop treating the capacity as reserved; the book latches a refusal of
+    /// new entries until a renewal succeeds again.
+    ///
+    /// Renewal is driven by the HOLDER, not by a detached timer: an entry that
+    /// stops making progress stops renewing, so expiry stays the crash and
+    /// hang recovery path. A reservation is never renewed after release.
+    pub async fn renew(&self) -> bool {
+        let Some(lease) = &self._lease else {
+            return false;
+        };
+        lease.renew().await
+    }
+
+    /// Hold this reservation with a progress heartbeat for as long as the
+    /// returned guard lives.
+    ///
+    /// The heartbeat renews every `ttl/3`. It holds only a WEAK reference to
+    /// the lease, so it can never keep a reservation alive on its own: when
+    /// the entry drops its guard the heartbeat exits, and when the process
+    /// dies the heartbeat dies with it. Dropping the returned guard aborts the
+    /// task and releases the reservation.
+    ///
+    /// Outside a Tokio runtime no heartbeat is spawned and the plain lease
+    /// semantics apply (expiry only).
+    #[must_use]
+    pub fn with_heartbeat(self) -> ReservationHeartbeat {
+        let task = self._lease.as_ref().and_then(|lease| {
+            let runtime = tokio::runtime::Handle::try_current().ok()?;
+            let weak = Arc::downgrade(lease);
+            let period = std::time::Duration::from_millis((lease.ttl_secs.max(1) * 1000) / 3);
+            Some(runtime.spawn(async move {
+                loop {
+                    tokio::time::sleep(period).await;
+                    // Weak: a dropped guard ends the heartbeat instead of
+                    // being kept alive by it.
+                    let Some(lease) = weak.upgrade() else {
+                        return;
+                    };
+                    if lease.released.load(std::sync::atomic::Ordering::Acquire) {
+                        return;
+                    }
+                    if !lease.renew().await {
+                        // The guarantee is lost. `renew` has latched the
+                        // book; stop beating for a lease we no longer hold.
+                        return;
+                    }
+                }
+            }))
+        });
+        ReservationHeartbeat {
+            reservation: self,
+            task,
+        }
+    }
+}
+
+/// A reservation plus its progress heartbeat. Owns the reservation: dropping
+/// this aborts the heartbeat and releases the capacity.
+#[derive(Debug)]
+pub struct ReservationHeartbeat {
+    reservation: GlobalRiskReservation,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl ReservationHeartbeat {
+    /// Reservation identity, for callers that exclude their own pending entry.
+    pub fn id(&self) -> Option<&str> {
+        self.reservation.id()
+    }
+
+    /// Renew immediately (the heartbeat also does this on its own cadence).
+    pub async fn renew(&self) -> bool {
+        self.reservation.renew().await
+    }
+
+    /// Release at an explicit completion point, stopping the heartbeat first.
+    pub async fn release(mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+        self.reservation.clone().release().await;
+    }
+}
+
+impl Drop for ReservationHeartbeat {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
         }
     }
 }
@@ -215,6 +408,11 @@ pub struct GlobalRiskEngine {
     seq: AtomicU64,
     recent: RwLock<VecDeque<GlobalRiskDecision>>,
     reservations: Arc<ReservationBook>,
+    /// Set when the durable kill-switch journal could NOT be read at startup.
+    /// While set, every new entry is refused: an operator's runtime emergency
+    /// stop lives in that journal, and "we could not read it" must never mean
+    /// "no switch was engaged". Cleared only by a successful restore.
+    switch_journal_degraded: std::sync::atomic::AtomicBool,
 }
 
 impl GlobalRiskEngine {
@@ -238,7 +436,27 @@ impl GlobalRiskEngine {
             seq: AtomicU64::new(1),
             recent: RwLock::new(VecDeque::with_capacity(RECENT_DECISIONS)),
             reservations: Arc::new(ReservationBook::default()),
+            switch_journal_degraded: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// True while the runtime kill-switch state is unproven because the
+    /// durable journal could not be read. Entries are refused; protective
+    /// exits, cancels and reconciliation are unaffected. Readiness surfaces
+    /// this so an operator sees WHY the deployment refuses to trade.
+    /// True while a still-held entry reservation has lost its durable lease.
+    /// New entries are refused; a successful renewal clears it.
+    pub fn reservation_renewal_degraded(&self) -> bool {
+        !self
+            .reservations
+            .lost_leases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+    }
+
+    pub fn switch_journal_degraded(&self) -> bool {
+        self.switch_journal_degraded.load(Ordering::SeqCst)
     }
 
     /// Attach the durable journal (startup, before recovery).
@@ -288,13 +506,34 @@ impl GlobalRiskEngine {
     }
 
     /// Restore runtime-engaged kill switches from the journal (startup).
+    ///
+    /// FAIL CLOSED: when the journal cannot be read, the runtime switches are
+    /// unknown, so a latch refuses every new entry until a later `restore()`
+    /// succeeds. Returning `0` and continuing (the previous behaviour) silently
+    /// discarded an operator's emergency stop across a restart — the one
+    /// control that must survive a crash.
     pub async fn restore(&self) -> usize {
         let store = self.store().await;
         let n = match store.load_kill_switches().await {
-            Some(states) => self.switches.restore(states),
+            Some(states) => {
+                let restored = self.switches.restore(states);
+                self.switch_journal_degraded.store(false, Ordering::SeqCst);
+                restored
+            }
             None => {
+                self.switch_journal_degraded.store(true, Ordering::SeqCst);
                 metrics::count_journal_error("load_kill_switches");
-                warn!("global risk: kill-switch journal unavailable — only configured switches are active");
+                warn!(
+                    "global risk: kill-switch journal UNREADABLE — runtime switches are unknown; \
+                     refusing every new entry until the journal can be read (fail closed). \
+                     Protective exits, cancels and reconciliation keep running."
+                );
+                audit::kill_switch(
+                    &self.bus,
+                    "journal_unavailable",
+                    "kill_switches",
+                    "kill-switch journal unreadable at startup; new entries refused until it is readable",
+                );
                 0
             }
         };
@@ -363,6 +602,29 @@ impl GlobalRiskEngine {
                 });
         if !store.upsert_kill_switch(&state).await {
             metrics::count_journal_error("upsert_kill_switch");
+            // The switch changed in THIS process but is not durable. A restart
+            // would come back with the operator's emergency stop missing, and
+            // until then every other scope keeps trading against a state the
+            // journal cannot confirm. Latch the same fail-closed state an
+            // unreadable journal produces: refuse new entries until a
+            // successful `restore()` proves the durable state again.
+            //
+            // Only the STATE write latches. A failed append of the audit EVENT
+            // loses history, not the stop itself, and must not halt trading.
+            self.switch_journal_degraded.store(true, Ordering::SeqCst);
+            warn!(
+                scope = %scope,
+                action,
+                "global risk: kill-switch state could NOT be persisted — the change is \
+                 not durable; refusing every new entry until the journal is proven again \
+                 (fail closed). Protective exits, cancels and reconciliation keep running."
+            );
+            audit::kill_switch(
+                &self.bus,
+                "journal_write_failed",
+                &scope.as_string(),
+                "kill-switch state write failed; new entries refused until the journal is readable",
+            );
         }
         let event = KillSwitchEvent {
             scope: scope.clone(),
@@ -408,7 +670,7 @@ impl GlobalRiskEngine {
         req: &GlobalRiskRequest,
         ctx: &DecisionContext,
     ) -> GlobalRiskDecision {
-        let decision = self.decide_inner(req, ctx, true).await;
+        let decision = self.decide_inner(req, ctx, true, None).await;
         self.record(&decision).await;
         decision
     }
@@ -434,6 +696,7 @@ impl GlobalRiskEngine {
                             ctx,
                             true,
                             "cluster entry-admission lock unavailable",
+                            None,
                         )
                         .await;
                     return (decision, None);
@@ -445,14 +708,23 @@ impl GlobalRiskEngine {
         if store.has_distributed_entry_reservations() {
             let Some(active) = store.active_entry_reservations().await else {
                 let decision = self
-                    .reservation_failure(req, ctx, true, "cluster entry reservations unavailable")
+                    .reservation_failure(
+                        req,
+                        ctx,
+                        true,
+                        "cluster entry reservations unavailable",
+                        None,
+                    )
                     .await;
                 return (decision, None);
             };
             self.install_distributed_reservations(active);
         }
-        let mut decision = self.decide_inner(req, ctx, true).await;
-        let expires_at = Utc::now() + chrono::Duration::seconds(300);
+        let mut decision = self.decide_inner(req, ctx, true, None).await;
+        let expires_at = Utc::now()
+            + chrono::Duration::seconds(
+                i64::try_from(cfg_entry_reservation_ttl(&self.config).await).unwrap_or(300),
+            );
         let reservation = if decision.accepted() {
             let record = Self::reservation_record(&decision, req, None, expires_at);
             if store.has_distributed_entry_reservations()
@@ -481,7 +753,7 @@ impl GlobalRiskEngine {
         req: &GlobalRiskRequest,
         ctx: &DecisionContext,
     ) -> GlobalRiskDecision {
-        let decision = self.decide_inner(req, ctx, false).await;
+        let decision = self.decide_inner(req, ctx, false, None).await;
         self.record(&decision).await;
         decision
     }
@@ -505,6 +777,7 @@ impl GlobalRiskEngine {
                             ctx,
                             false,
                             "cluster entry-admission lock unavailable",
+                            Some(organization),
                         )
                         .await;
                     return (decision, None);
@@ -516,14 +789,23 @@ impl GlobalRiskEngine {
         if store.has_distributed_entry_reservations() {
             let Some(active) = store.active_entry_reservations().await else {
                 let decision = self
-                    .reservation_failure(req, ctx, false, "cluster entry reservations unavailable")
+                    .reservation_failure(
+                        req,
+                        ctx,
+                        false,
+                        "cluster entry reservations unavailable",
+                        Some(organization),
+                    )
                     .await;
                 return (decision, None);
             };
             self.install_distributed_reservations(active);
         }
-        let mut decision = self.decide_inner(req, ctx, false).await;
-        let expires_at = Utc::now() + chrono::Duration::seconds(300);
+        let mut decision = self.decide_inner(req, ctx, false, Some(organization)).await;
+        let expires_at = Utc::now()
+            + chrono::Duration::seconds(
+                i64::try_from(cfg_entry_reservation_ttl(&self.config).await).unwrap_or(300),
+            );
         let reservation = if decision.accepted() {
             let record = Self::reservation_record(&decision, req, Some(organization), expires_at);
             if store.has_distributed_entry_reservations()
@@ -601,10 +883,15 @@ impl GlobalRiskEngine {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         entries.insert(id.clone(), row);
+        let ttl_secs = expires_at
+            .signed_duration_since(Utc::now())
+            .num_seconds()
+            .max(1) as u64;
         Some(GlobalRiskReservation::new(
             id,
             &self.reservations,
             store.has_distributed_entry_reservations().then_some(store),
+            ttl_secs,
         ))
     }
 
@@ -644,9 +931,10 @@ impl GlobalRiskEngine {
         ctx: &DecisionContext,
         include_deployment_portfolio: bool,
         detail: &str,
+        organization: Option<crate::tenant::OrganizationId>,
     ) -> GlobalRiskDecision {
         let mut decision = self
-            .decide_inner(req, ctx, include_deployment_portfolio)
+            .decide_inner(req, ctx, include_deployment_portfolio, organization)
             .await;
         decision.verdict = GlobalVerdict::Reject;
         decision.reason = Some(GlobalRejectReason::InvalidPortfolio);
@@ -697,11 +985,12 @@ impl GlobalRiskEngine {
         req: &GlobalRiskRequest,
         ctx: &DecisionContext,
         include_deployment_portfolio: bool,
+        organization: Option<crate::tenant::OrganizationId>,
     ) -> GlobalRiskDecision {
         let cfg = self.config.read().await.clone();
         let ts = Utc::now();
         let seq = self.seq.fetch_add(1, Ordering::Relaxed);
-        let id = decision_id(req, ts, seq);
+        let id = decision_id(req, ts, seq, &self.replica_id, organization);
         let mut snapshot = DecisionSnapshot {
             capital_base_ref: if include_deployment_portfolio {
                 cfg.capital_base_ref
@@ -754,6 +1043,28 @@ impl GlobalRiskEngine {
                 break 'check Err((
                     GlobalRejectReason::GlobalKillSwitch,
                     "process-wide kill switch engaged".into(),
+                ));
+            }
+            // The runtime switch state is unproven: the journal that holds an
+            // operator's emergency stop could not be read. Refuse entries
+            // rather than assume no switch was engaged.
+            if self.switch_journal_degraded() {
+                break 'check Err((
+                    GlobalRejectReason::SwitchJournalUnavailable,
+                    "kill-switch journal unreadable — runtime kill switches are unknown; \
+                     refusing new entries until the journal is readable"
+                        .into(),
+                ));
+            }
+            // A renewal for a still-held reservation lost its durable lease.
+            // Capacity another replica may already have taken cannot be
+            // re-reserved here, so stop admitting until a renewal succeeds.
+            if self.reservation_renewal_degraded() {
+                break 'check Err((
+                    GlobalRejectReason::ReservationLeaseLost,
+                    "an in-flight entry lost its durable risk reservation; cluster capacity \
+                     is unproven — refusing new entries until a renewal succeeds"
+                        .into(),
                 ));
             }
             if let Some(s) = self.switches.venue_killed(req.venue) {
@@ -1377,5 +1688,129 @@ mod ledger_conflict_tests {
         // pending-but-unproven event does not latch a permanent local fence.
         let decision = engine(ledger).decide(&request(), &context()).await;
         assert!(decision.accepted(), "{}", decision.detail);
+    }
+}
+
+/// The kill-switch journal is a SAFETY control: an operator's runtime
+/// emergency stop lives there. These tests pin the fail-closed contract —
+/// "could not read the journal" must never become "no switch was engaged".
+#[cfg(test)]
+mod switch_journal_fail_closed_tests {
+    use super::*;
+    use crate::accounting::GlobalLedger;
+    use crate::models::{BotModule, ExecutionMode, Venue};
+
+    fn request() -> GlobalRiskRequest {
+        GlobalRiskRequest {
+            module: BotModule::Sniper,
+            venue: Venue::PumpFun,
+            wallet: "w".into(),
+            strategy: "sniper".into(),
+            asset: "MINT".into(),
+            quote_asset: "SOL".into(),
+            requested_quote: 1.0,
+            mode: ExecutionMode::Paper,
+        }
+    }
+
+    fn engine() -> GlobalRiskEngine {
+        GlobalRiskEngine::new(
+            GlobalRiskConfig::default(),
+            Arc::new(GlobalLedger::new(EventBus::default(), "switch-test")),
+            EventBus::default(),
+            "switch-test-replica",
+        )
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_switch_journal_refuses_new_entries() {
+        let engine = engine();
+        let store = Arc::new(MemoryRiskStore::default());
+        engine.attach_store(store.clone()).await;
+
+        // Baseline: with a readable (empty) journal the entry is accepted.
+        assert_eq!(engine.restore().await, 0);
+        assert!(!engine.switch_journal_degraded());
+        let ok = engine.decide(&request(), &DecisionContext::default()).await;
+        assert!(ok.accepted(), "{}", ok.detail);
+
+        // The journal becomes unreadable across a restart.
+        store.set_unavailable(true);
+        assert_eq!(engine.restore().await, 0);
+        assert!(
+            engine.switch_journal_degraded(),
+            "an unreadable journal must latch the degraded state"
+        );
+        let refused = engine.decide(&request(), &DecisionContext::default()).await;
+        assert!(
+            !refused.accepted(),
+            "entry must be refused: {}",
+            refused.detail
+        );
+        assert_eq!(
+            refused.reason,
+            Some(GlobalRejectReason::SwitchJournalUnavailable)
+        );
+        assert!(refused.reason.expect("reason present").is_kill_switch());
+    }
+
+    #[tokio::test]
+    async fn a_successful_restore_clears_the_latch() {
+        let engine = engine();
+        let store = Arc::new(MemoryRiskStore::default());
+        engine.attach_store(store.clone()).await;
+        store.set_unavailable(true);
+        engine.restore().await;
+        assert!(engine.switch_journal_degraded());
+        assert!(!engine
+            .decide(&request(), &DecisionContext::default())
+            .await
+            .accepted());
+
+        // Journal readable again: the latch clears and entries resume.
+        store.set_unavailable(false);
+        engine.restore().await;
+        assert!(!engine.switch_journal_degraded());
+        assert!(engine
+            .decide(&request(), &DecisionContext::default())
+            .await
+            .accepted());
+    }
+
+    /// An operator's runtime stop must still be restored when the journal IS
+    /// readable — the fail-closed latch must not mask a real restored switch.
+    #[tokio::test]
+    async fn a_restored_operator_stop_still_blocks_entries() {
+        let store = Arc::new(MemoryRiskStore::default());
+        let first = engine();
+        first.attach_store(store.clone()).await;
+        assert_eq!(
+            first
+                .engage(KillScope::Strategy("sniper".into()), "incident", "op")
+                .await,
+            SwitchOutcome::Changed
+        );
+
+        let second = engine();
+        second.attach_store(store).await;
+        assert_eq!(second.restore().await, 1);
+        assert!(!second.switch_journal_degraded());
+        let decision = second.decide(&request(), &DecisionContext::default()).await;
+        assert_eq!(
+            decision.reason,
+            Some(GlobalRejectReason::StrategyKillSwitch)
+        );
+    }
+
+    /// A fresh engine that never attempted a restore is not degraded: the
+    /// in-memory/no-database path keeps its existing behaviour.
+    #[tokio::test]
+    async fn a_fresh_engine_without_a_restore_attempt_is_not_degraded() {
+        let engine = engine();
+        assert!(!engine.switch_journal_degraded());
+        assert!(engine
+            .decide(&request(), &DecisionContext::default())
+            .await
+            .accepted());
     }
 }

@@ -42,7 +42,7 @@ Read top to bottom as "where in `process_event` the process died".
 | C | after the write-ahead intent record, before broadcast | intent journal row `pending`, no ledger signature | generic: the intent reconciler parks the orphan and gates the symbol; copy: nothing to do | none |
 | D | after broadcast, before fill bookkeeping | ledger record `submitted` / `pending` with a signature; no position | **`HoldAmbiguous`**: never resubmit; the ledger's `resolve_after_restart` + the signature truth source decide; if it landed, the position is recreated by generic recovery from the ledger/trade, and the next copy reconciliation `RestoreLink`s it | the mirrored size, resolved by reconciliation |
 | E | after fill bookkeeping, before the link / journal write | position with `copied_wallet`, no link, journal row missing or `RISK_APPROVED` | **`RestoreLink`** from the position (leader = `copied_wallet`, entry signature from the position, event id from the journal when present) | none |
-| F | entry provably never landed (ledger `failed` / `expired` after the crash) but a position was booked | position whose `entry_signature` the ledger settled as failed | **`CleanupFailedEntry`**: qty and cost basis zeroed, position closed as `Failed`, link closed — no sell (no tokens were received) | none |
+| F | entry provably never landed (ledger `failed` / `expired` / `reconciled` **with a failure class** after the crash) but a position was booked | position whose `entry_signature` the ledger settled as failed — `ExecutionRecord::provably_not_landed()`, the same rule the sniper sweeper uses | **`CleanupFailedEntry`**: qty and cost basis zeroed, position closed as `Failed`, link closed — no sell (no tokens were received) | none |
 | G | position closed (sweeper / operator) but the link stayed `open` | closed or missing position, open link | **`CloseLink`** (`closed` / `orphaned`) | none |
 | H | during a mirrored exit | ledger exit intent live | generic recovery owns the exit signature; copy reconciliation closes the link once the position is gone | the exit's proceeds, resolved by reconciliation |
 
@@ -126,7 +126,7 @@ ledger for ambiguity. Findings and actions:
 
 | Finding | Action | Sells? |
 |---|---|---|
-| `leader_exited_we_hold` | `Flag`, or `MirrorExit` when `reconcile_auto_exit && mirror_exits` | only with auto exit, through `exit::sell_position` under an ownership permit (`exit:{position}:recon_exit`) |
+| `leader_exited_we_hold` | `Flag`, or `MirrorExit` when `reconcile_auto_exit && mirror_exits` **and** neither the entry nor a previous exit is ambiguous | only with auto exit, through `exit::sell_position` under an ownership permit (`exit:{position}:recon_exit`) |
 | `leader_removed_we_hold` | `Flag` | no |
 | `link_without_position` | `CloseLink` | no |
 | `quantity_mismatch` | `UpdateLink` | no |

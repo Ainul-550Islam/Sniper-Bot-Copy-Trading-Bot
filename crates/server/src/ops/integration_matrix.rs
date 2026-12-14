@@ -88,13 +88,13 @@ impl IntegrationMatrix {
             "postgres_integration",
             MatrixStatus::NotRun,
             "requires POSTGRES_URL",
-            Some("cargo test -p bot-core --test db_integration -- --ignored".into()),
+            Some("cargo test -p bot-core --test db_integration".into()),
         );
         m.set(
             "redis_integration",
             MatrixStatus::NotRun,
             "requires REDIS_URL",
-            Some("cargo test -p bot-core --test redis_integration -- --ignored".into()),
+            Some("cargo test -p bot-core --test redis_integration".into()),
         );
         m.set(
             "frontend",

@@ -25,13 +25,13 @@ use bot_core::models::{
     BotModule, ExecutionMode, Position, PositionSide, PositionStatus, Trade, TradeSource, Venue,
 };
 use bot_core::risk::{ExitRule, RiskEngine};
-use bot_core::state::Shared;
+use bot_core::state::{PositionMark, Shared};
 
 use solana_kit::consts::WSOL_MINT;
 use solana_kit::execute::{exec_policy_from_config, ExecStatus, Executor};
 use solana_kit::jupiter::{Jupiter, QuoteRequest};
 use solana_kit::layout::LayoutStore;
-use solana_kit::pump::{self, BondingCurveState, BuildOptions, PumpContext};
+use solana_kit::pump::{self, BondingCurveState, BuildOptions, CurveRefusal, PumpContext};
 use solana_kit::rpc::Rpc;
 use solana_kit::tokens::Wallet;
 use solana_kit::tx::TxRequest;
@@ -40,8 +40,11 @@ use crate::intent::{exit_intent_id, exit_label, ExitRoute};
 
 /// Sweep interval for mirrored positions.
 const SWEEP_INTERVAL: Duration = Duration::from_secs(4);
-/// Reference size for marking a graduated token via Jupiter (1 whole token).
-const MARK_REFERENCE_RAW: u64 = 1_000_000;
+/// Decimals of a pump.fun curve mint. This is a PROTOCOL invariant, not a
+/// guess: every pump.fun mint is created with 6 decimals. A graduated token
+/// routed through the aggregator is an arbitrary SPL mint and its decimals
+/// are read from the chain instead (see `base_decimals_for`).
+pub(crate) const PUMP_CURVE_DECIMALS: u8 = 6;
 
 /// Outcome of a copy exit attempt; an ambiguous live broadcast must not be
 /// represented as a settled sale or blindly retried.
@@ -79,6 +82,9 @@ pub struct ExitSweeper {
     /// executor carries the tenant broadcast guard. `None` = operator
     /// mode, unchanged.
     tenant: Option<solana_kit::tenant_signing_context::TenantSigningContext>,
+    /// Tenant fee-projection sink (batch 33): the sweeper's direct-curve exits
+    /// record the acting tenant's assessed fee projection, like the mirror.
+    fee_projection: Option<Arc<dyn crate::platform_fee::CopyFeeProjection>>,
     journal: Option<Arc<dyn crate::recovery::CopyStore>>,
     unresolved_latch: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -105,6 +111,8 @@ impl ExitSweeper {
         let mut executor =
             Executor::new(rpc.clone(), wallet.clone(), exec_policy_from_config(&cfg))
                 .with_fee_policy(solana_kit::execute::fee_policy_from_config(&cfg));
+        // Landing router (`[landing]`), batch 16 — exits move money too.
+        executor = solana_kit::execute::attach_landing(executor, &cfg);
         if let Some(reg) = &signers {
             executor = executor.with_signer_registry(Arc::clone(reg));
         }
@@ -120,9 +128,27 @@ impl ExitSweeper {
             intents,
             ownership,
             tenant: None,
+            fee_projection: None,
             journal: None,
             unresolved_latch: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
+    }
+
+    /// Attach the tenant fee-projection sink (batch 33). Without it the
+    /// sweeper records no fee projection; operator mode is unchanged.
+    pub fn set_fee_projection(
+        &mut self,
+        projection: Option<Arc<dyn crate::platform_fee::CopyFeeProjection>>,
+    ) {
+        self.fee_projection = projection;
+    }
+
+    /// Replace the sweeper's Jupiter client (batch 35). The sweeper marks
+    /// graduated positions and sells them through this client, so a scripted
+    /// quote server can be injected for offline proof. Production default is
+    /// unchanged (`Jupiter::new()`).
+    pub fn set_jupiter(&mut self, jupiter: Jupiter) {
+        self.jupiter = jupiter;
     }
 
     /// Attach the bot's journal and local safety latch. A standalone sweeper
@@ -193,14 +219,73 @@ impl ExitSweeper {
             if !kill {
                 match mark_price_sol(&self.rpc, &self.jupiter, &position.symbol).await {
                     Ok(mark) if mark.is_finite() && mark > 0.0 => {
-                        position.last_mark = mark;
-                        position.trailing_high_water =
-                            Some(position.trailing_high_water.map_or(mark, |h| h.max(mark)));
-                        position.updated_at = Utc::now();
-                        self.state.upsert_position(position.clone()).await;
-                        self.state
-                            .set_unrealized(BotModule::Copy, position.unrealised())
-                            .await;
+                        // A035: `position` is a snapshot taken BEFORE the RPC
+                        // round trip above. A mirrored fill, a partial exit or
+                        // the reconciler may have rewritten it since. The mark
+                        // is therefore written through a VERSION GUARD that
+                        // compares and swaps under one lock, instead of
+                        // upserting this whole stale clone over live state.
+                        match self
+                            .state
+                            .mark_position_versioned(&position.id, position.version, mark)
+                            .await
+                        {
+                            PositionMark::Applied(live) => {
+                                position = live;
+                                self.state
+                                    .set_unrealized(BotModule::Copy, position.unrealised())
+                                    .await;
+                            }
+                            PositionMark::Stale(live) => {
+                                // The price observation is still valid, so
+                                // rebase ONCE against the live version. Only
+                                // the mark fields move; qty, cost and status
+                                // stay whatever the other writer committed.
+                                debug!(
+                                    position = %position.id,
+                                    expected_version = position.version,
+                                    live_version = live.version,
+                                    "copy mark rebased onto a newer position version"
+                                );
+                                let live_version = live.version;
+                                match self
+                                    .state
+                                    .mark_position_versioned(&live.id, live_version, mark)
+                                    .await
+                                {
+                                    PositionMark::Applied(fresh) => {
+                                        position = fresh;
+                                        self.state
+                                            .set_unrealized(BotModule::Copy, position.unrealised())
+                                            .await;
+                                    }
+                                    PositionMark::Stale(newer) => {
+                                        // Two writers raced us twice: do not
+                                        // fight them. Decide on the live
+                                        // record, mark unchanged.
+                                        position = newer;
+                                    }
+                                    PositionMark::Closed(closed) => {
+                                        position = closed;
+                                    }
+                                    PositionMark::NotFound => continue,
+                                    PositionMark::Invalid => {
+                                        position = live;
+                                    }
+                                }
+                            }
+                            PositionMark::Closed(closed) => {
+                                // Closed while we were fetching a price: a
+                                // trailing mark on a closed record is
+                                // meaningless and no exit may be attempted.
+                                debug!(position = %closed.id, "copy position closed before mark; skipping");
+                                continue;
+                            }
+                            PositionMark::NotFound => continue,
+                            PositionMark::Invalid => {
+                                debug!(symbol = %position.symbol, "non-positive mark, holding")
+                            }
+                        }
                     }
                     Ok(_) => debug!(symbol = %position.symbol, "non-positive mark, holding"),
                     Err(e) => debug!(symbol = %position.symbol, error = %e, "could not mark"),
@@ -288,9 +373,11 @@ impl ExitSweeper {
             let result = sell_position(
                 &self.state,
                 &self.rpc,
+                &self.jupiter,
                 &self.wallet,
                 &mut self.executor,
                 self.tenant.as_ref(),
+                self.fee_projection.as_ref(),
                 &self.layouts,
                 &self.risk,
                 &position,
@@ -314,13 +401,48 @@ impl ExitSweeper {
                     intent_id,
                     signature,
                 }) => {
-                    // Sweeper outcomes have no copy-event row. Block further
-                    // attempts in this process rather than assuming they were
-                    // recorded; this latch is not durable across restart.
+                    // Journal the unresolved exit DURABLY. Two reasons, neither
+                    // of which is "the only thing stopping a double sale":
+                    // `sell_position` already refuses while the execution
+                    // ledger holds a live exit for this wallet+mint, and the
+                    // server rehydrates that ledger at startup.
+                    // (1) Reconciliation reads the COPY JOURNAL, not the
+                    // ledger, for `UnresolvedExit`. Without this row a
+                    // sweeper-originated ambiguity is invisible to it: no
+                    // finding names the position and auto-exit stays armed.
+                    // (2) The ledger restore degrades open (`list_open`
+                    // unreadable => "duplicate guard starts empty"). This row
+                    // is an independent durable input to the live-exit guard
+                    // above, so that degraded path is still covered.
+                    // The in-process latch alone dies with the process.
+                    let journaled = match &self.journal {
+                        Some(store) => {
+                            store
+                                .record_event(sweeper_exit_record(
+                                    &position,
+                                    &intent_id,
+                                    signature.as_deref(),
+                                    position.qty * decision.fraction,
+                                ))
+                                .await
+                        }
+                        // No durable journal: the latch is the only guard we
+                        // have, and it is known to be restart-fragile.
+                        None => false,
+                    };
+                    if !journaled {
+                        crate::metrics::count_journal_error("record_event");
+                        self.state
+                            .record_error(
+                                BotModule::Copy,
+                                "ambiguous sweeper exit was not journaled; the unresolved-exit guard will not survive a restart",
+                            )
+                            .await;
+                    }
                     self.unresolved_latch
                         .store(true, std::sync::atomic::Ordering::SeqCst);
                     self.state.record_error(BotModule::Copy, "ambiguous sweeper exit requires reconciliation; local live buys and exits blocked").await;
-                    warn!(symbol = %position.symbol, %intent_id, ?signature, "copy exit unresolved; reconciliation required");
+                    warn!(symbol = %position.symbol, %intent_id, ?signature, journaled, "copy exit unresolved; reconciliation required");
                 }
                 Ok(ExitOutcome::Noop | ExitOutcome::Filled) => {}
             }
@@ -344,10 +466,37 @@ pub async fn mark_price_sol(rpc: &Rpc, jupiter: &Jupiter, mint_str: &str) -> Bot
             }
         }
     }
+    // The reference is ONE WHOLE TOKEN of THIS mint. A hardcoded 1_000_000
+    // assumes 6 decimals: for a 9-decimal mint that quotes 0.001 of a token,
+    // so the mark comes back 1000x too small and the sweeper reads a healthy
+    // position as a 99.9% loss — then stops it out.
+    let decimals = rpc.token_decimals(&mint).await?;
     let quote = jupiter
-        .quote(&QuoteRequest::new(mint, *WSOL_MINT, MARK_REFERENCE_RAW))
+        .quote(&QuoteRequest::new(
+            mint,
+            *WSOL_MINT,
+            maths::one_whole_token_raw(decimals),
+        ))
         .await?;
     Ok(maths::lamports_to_sol(quote.out_amount_u64()?))
+}
+
+/// Decimals used to size a copy exit.
+///
+/// On the bonding curve the mint is a pump.fun mint (6dp by protocol). Once
+/// graduated the position is sold through the aggregator against an arbitrary
+/// SPL mint, so the decimals come from the chain — guessing 6 there sizes the
+/// sell wrong by orders of magnitude, exactly as the sniper's exit notes.
+/// An unreadable mint is an error, never a fallback guess.
+async fn exit_base_decimals(rpc: &Rpc, mint: &Pubkey, curve_complete: bool) -> BotResult<u8> {
+    if !curve_complete {
+        return Ok(PUMP_CURVE_DECIMALS);
+    }
+    rpc.token_decimals(mint).await.map_err(|e| {
+        BotError::invalid(format!(
+            "mint {mint} decimals unreadable; cannot size the copy exit: {e}"
+        ))
+    })
 }
 
 /// Sell `fraction` of a position, book the PnL, and close or trim it.
@@ -356,6 +505,46 @@ pub async fn mark_price_sol(rpc: &Rpc, jupiter: &Jupiter, mint_str: &str) -> Bot
 /// (whale sold). Routes through the bonding curve while the token is on it,
 /// otherwise through Jupiter.
 #[allow(clippy::too_many_arguments)]
+/// Durable journal row for a RULE-DRIVEN exit whose broadcast outcome is
+/// unproven. The sweeper has no leader trade behind it, so `leader` is empty
+/// on purpose: reconciliation matches leader activity on `leader`, and this
+/// row must feed the unresolved-exit guard WITHOUT being reported as "the
+/// leader sold". `event_id` is derived from the per-attempt intent, so
+/// re-journaling the same attempt is idempotent.
+fn sweeper_exit_record(
+    position: &bot_core::models::Position,
+    intent_id: &str,
+    signature: Option<&str>,
+    attempted_qty: f64,
+) -> bot_core::db::copy::CopyEventRecord {
+    let now = Utc::now();
+    bot_core::db::copy::CopyEventRecord {
+        event_id: format!("sweep-exit-{intent_id}"),
+        leader: String::new(),
+        signature: signature.unwrap_or_default().to_string(),
+        slot: 0,
+        // `Position::symbol` IS the mint address for a Solana position.
+        mint: position.symbol.clone(),
+        side: "sell".into(),
+        venue: position.venue.as_str().to_string(),
+        token_amount: attempted_qty,
+        sol_amount: 0.0,
+        source: "sweeper".into(),
+        source_sequence: 0,
+        event_at: None,
+        observed_at: now,
+        stage: "AMBIGUOUS".into(),
+        reject_reason: None,
+        detail: Some(
+            "rule-driven exit broadcast; landing unproven — reconciliation required".into(),
+        ),
+        intent_id: Some(intent_id.to_string()),
+        position_id: Some(position.id.clone()),
+        created_at: now,
+        updated_at: now,
+    }
+}
+
 /// Stamp tenant metadata onto a copy request (shared by the exit paths).
 /// Never overwrites an explicitly attached meta — the guard judges
 /// mismatches, a rewrite would mask them.
@@ -410,11 +599,17 @@ fn stamp_copy_built(
 pub async fn sell_position(
     state: &Shared,
     rpc: &Rpc,
+    jupiter: &Jupiter,
     wallet: &Arc<Wallet>,
     executor: &mut Executor,
     // Tenant signing context for this bot (PROMPT 4/10 §C). `None` =
     // operator mode: the request is not stamped and runs unguarded.
     tenant: Option<&solana_kit::tenant_signing_context::TenantSigningContext>,
+    // Tenant fee-projection sink (batch 33). With a tenant context AND a bound
+    // sink, the exit direct-curve seam records the acting tenant's assessed fee
+    // projection, exactly as the entry seam does (batch 32). `None` = no
+    // projection: operator mode unchanged.
+    fee_projection: Option<&Arc<dyn crate::platform_fee::CopyFeeProjection>>,
     layouts: &Arc<RwLock<LayoutStore>>,
     risk: &RiskEngine,
     position: &Position,
@@ -450,19 +645,31 @@ pub async fn sell_position(
         permit.finish(false).await;
         return Ok(ExitOutcome::Noop);
     }
-    let sell_qty_human = position.qty * fraction;
-    let sell_raw = maths::to_raw_amount(sell_qty_human, 6);
-    if sell_raw == 0 {
-        permit.finish(false).await;
-        return Ok(ExitOutcome::Noop);
-    }
-
     let mint = Pubkey::try_from(position.symbol.as_str())
         .map_err(|e| BotError::invalid(format!("position mint {}: {e}", position.symbol)))?;
     let cfg = state.config_snapshot().await;
     let slippage_pct = cfg.copy.slippage_pct;
 
-    let ctx = PumpContext::load(rpc, &mint, &wallet.pubkey, None).await?;
+    // OBSERVED, not strict: `PumpContext::load` REFUSES a graduated curve, so
+    // the aggregator branch below was unreachable and a copy position in a
+    // graduated token could never be sold — the sweeper retried a permanent
+    // error forever. Graduation is a real market state, not a failure to load.
+    // Empty virtual reserves are still refused: there is no price to trade.
+    let ctx = PumpContext::load_observed(rpc, &mint, &wallet.pubkey, None).await?;
+    if matches!(ctx.curve.refusal(), Some(CurveRefusal::EmptyReserves)) {
+        return Err(BotError::solana(format!(
+            "bonding curve for {mint} has empty virtual reserves; cannot size the copy exit"
+        )));
+    }
+    // Size the sell in THIS mint's raw units. The venue is known now, so the
+    // curve keeps its protocol 6dp and the aggregator path reads the mint.
+    let base_decimals = exit_base_decimals(rpc, &mint, ctx.curve.complete).await?;
+    let sell_qty_human = position.qty * fraction;
+    let sell_raw = maths::to_raw_amount(sell_qty_human, base_decimals);
+    if sell_raw == 0 {
+        permit.finish(false).await;
+        return Ok(ExitOutcome::Noop);
+    }
     // Write-ahead intent (§I crash point C), rebuilt per branch because the
     // record is consumed by whichever broadcast actually runs.
     let mk_journal = || -> Journal<'_> {
@@ -499,6 +706,7 @@ pub async fn sell_position(
             wallet,
             executor,
             tenant,
+            fee_projection,
             layouts,
             &ctx,
             &cfg,
@@ -511,8 +719,10 @@ pub async fn sell_position(
     } else if cfg.sniper.use_jupiter_fallback {
         sell_via_jupiter(
             state,
+            jupiter,
             executor,
             tenant,
+            fee_projection,
             rpc,
             wallet,
             mint,
@@ -662,6 +872,7 @@ async fn sell_on_curve(
     wallet: &Arc<Wallet>,
     executor: &mut Executor,
     tenant: Option<&solana_kit::tenant_signing_context::TenantSigningContext>,
+    fee_projection: Option<&Arc<dyn crate::platform_fee::CopyFeeProjection>>,
     layouts: &Arc<RwLock<LayoutStore>>,
     ctx: &PumpContext,
     cfg: &bot_core::config::Config,
@@ -695,6 +906,27 @@ async fn sell_on_curve(
         intent_id,
     )? {
         req = req.with_instruction(fee_ix);
+        crate::platform_fee::freeze_direct_fee_policy(
+            state,
+            &cfg.platform_fee,
+            intent_id,
+            cfg.execution.mode,
+        )
+        .await;
+        // Batch 33: record the acting tenant's immutable fee PROJECTION for the
+        // exit, tied to the intent-time policy — the same seam as the entry
+        // (batch 32). No-op in operator mode; never fails the exit.
+        crate::platform_fee::project_tenant_direct_fee(
+            state,
+            tenant,
+            fee_projection,
+            &cfg.platform_fee,
+            intent_id,
+            min_sol_output,
+            &wallet.pubkey,
+            cfg.execution.mode,
+        )
+        .await;
     }
     if cfg.execution.use_jito {
         req = req.jito_tip(cfg.execution.jito_tip_lamports);
@@ -745,8 +977,13 @@ async fn sell_on_curve(
 #[allow(clippy::too_many_arguments)]
 async fn sell_via_jupiter(
     state: &Shared,
+    jupiter: &Jupiter,
     executor: &Executor,
     tenant: Option<&solana_kit::tenant_signing_context::TenantSigningContext>,
+    // Tenant fee-projection sink (batch 34): the Jupiter exit records the
+    // acting tenant's assessed fee projection, as the direct-curve exit does
+    // (batch 33). `None` = operator mode, no projection.
+    fee_projection: Option<&Arc<dyn crate::platform_fee::CopyFeeProjection>>,
     rpc: &Rpc,
     wallet: &Arc<Wallet>,
     mint: Pubkey,
@@ -756,21 +993,40 @@ async fn sell_via_jupiter(
     intent_id: &str,
 ) -> BotResult<(f64, Option<String>, Venue, ExecStatus, ExecutionMode)> {
     let slippage_bps = (cfg.copy.slippage_pct * 100.0).round() as u64;
-    let jupiter = Jupiter::new();
     let base_request = QuoteRequest::new(mint, *WSOL_MINT, sell_raw).slippage_bps(slippage_bps);
     // The first quote provides SOL units for the dust decision. Token raw
     // units are never treated as lamports.
     let probe = jupiter.quote(&base_request).await?;
+    // The probe quote's SOL output is the notional the exit fee is assessed on
+    // (token raw units are never lamports).
+    let notional_lamports = probe.out_amount_u64()?;
     let request = crate::platform_fee::jupiter_fee_request(
         state,
         rpc,
         base_request,
-        probe.out_amount_u64()?,
+        notional_lamports,
         &cfg.platform_fee,
         intent_id,
         "copy",
     )
     .await?;
+    if request.platform_fee_bps.is_some() {
+        // Batch 34: record the acting tenant's immutable fee PROJECTION for the
+        // Jupiter exit, tied to the intent-time policy — the same contract as
+        // the direct-curve exit (batch 33). No-op in operator mode; never fails
+        // the exit.
+        crate::platform_fee::project_tenant_jupiter_fee(
+            state,
+            tenant,
+            fee_projection,
+            &cfg.platform_fee,
+            intent_id,
+            notional_lamports,
+            &wallet.pubkey,
+            cfg.execution.mode,
+        )
+        .await;
+    }
     let quote = jupiter.quote(&request).await?;
     let mut expected_out = quote.out_amount_u64()?;
     let mode = state.execution_mode().await;

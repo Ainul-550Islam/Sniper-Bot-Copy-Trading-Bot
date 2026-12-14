@@ -145,6 +145,30 @@ fn prune_timestamps(
 /// Everything the modules share. Cloning the `Arc` is cheap.
 pub type Shared = Arc<AppState>;
 
+/// Result of a VERSION-GUARDED mark write (A035).
+///
+/// A mark is a price observation fetched over the network. Between reading a
+/// position and receiving the price, another task can book a fill, resize the
+/// position or close it. The guarded write therefore refuses to publish a
+/// mark computed against a superseded record, and hands the caller the live
+/// record so it can rebase once instead of clobbering it.
+#[derive(Debug, Clone)]
+pub enum PositionMark {
+    /// The mark was applied to the record the caller had read. Carries the
+    /// updated position (new version, new `updated_at`).
+    Applied(Position),
+    /// Someone else wrote the position first: NOTHING was changed. Carries
+    /// the live record so the caller can retry against its version.
+    Stale(Position),
+    /// The position is terminal. A closed position is never re-marked — a
+    /// trailing high-water mark on a closed record is meaningless.
+    Closed(Position),
+    /// No such position in this process.
+    NotFound,
+    /// The price was not a usable mark (non-finite or non-positive).
+    Invalid,
+}
+
 pub struct AppState {
     /// Config as loaded at startup (immutable snapshot).
     pub initial_config: AppConfig,
@@ -221,6 +245,17 @@ pub struct AppState {
     dedup: std::sync::OnceLock<std::sync::Arc<crate::dedup::DedupStore>>,
     /// Order management system ledger; attached once at startup.
     orders: std::sync::OnceLock<std::sync::Arc<crate::oms::OrderManager>>,
+    /// Realized platform revenue poster (startup only; absent = no revenue
+    /// is recognized, and every attempt reports `no_poster`).
+    revenue: std::sync::OnceLock<std::sync::Arc<crate::billing::revenue::RevenuePoster>>,
+    /// Deployment tracked-wallet registry (startup only; absent = the feed
+    /// uses the configured `copy.wallets` list alone).
+    wallet_tracker: std::sync::OnceLock<
+        std::sync::Arc<crate::trading_repository::wallet_tracker::DeploymentWalletTracker>,
+    >,
+    /// Durable feed-signature retry queue (startup only; absent = backfill
+    /// failures are logged, not parked).
+    feed_retry: std::sync::OnceLock<std::sync::Arc<crate::db::feed_retry::FeedRetryRepo>>,
     /// Process shutdown coordinator; attached once at startup. Module loops
     /// watch it so SIGTERM drains instead of killing in-flight work.
     shutdown: std::sync::OnceLock<std::sync::Arc<crate::lifecycle::Shutdown>>,
@@ -408,6 +443,9 @@ impl AppState {
             counter: AtomicU64::new(1),
             dedup: std::sync::OnceLock::new(),
             orders: std::sync::OnceLock::new(),
+            revenue: std::sync::OnceLock::new(),
+            wallet_tracker: std::sync::OnceLock::new(),
+            feed_retry: std::sync::OnceLock::new(),
             shutdown: std::sync::OnceLock::new(),
             ledger,
             global_risk,
@@ -1114,8 +1152,17 @@ impl AppState {
             let positions = self.positions.read().await;
             !positions.contains_key(&id)
         };
+        let mut position = position;
         {
             let mut positions = self.positions.write().await;
+            // A035: every write advances the concurrency token, even when the
+            // caller hands us a whole record it read earlier. A stale clone
+            // must not hand the next reader a version that still matches its
+            // own snapshot.
+            position.version = positions
+                .get(&id)
+                .map_or(0, |live| live.version)
+                .saturating_add(1);
             positions.insert(id.clone(), position.clone());
         }
         if is_new {
@@ -1160,7 +1207,56 @@ impl AppState {
         let position = positions.get_mut(id)?;
         f(position);
         position.updated_at = Utc::now();
+        position.version = position.version.saturating_add(1);
         Some(position.clone())
+    }
+
+    /// Apply a price mark ONLY if the record is still the one the caller read
+    /// (A035).
+    ///
+    /// `expected_version` is the [`Position::version`] the caller observed.
+    /// The compare and the write happen under ONE lock, so no writer can slip
+    /// between them. On mismatch nothing is written and the live record is
+    /// returned; the caller may rebase once against that version.
+    ///
+    /// The trailing high-water mark only ever rises: it is the max of the
+    /// live value and the new mark, never a replacement.
+    pub async fn mark_position_versioned(
+        &self,
+        id: &str,
+        expected_version: u64,
+        mark: f64,
+    ) -> PositionMark {
+        if !mark.is_finite() || mark <= 0.0 {
+            return PositionMark::Invalid;
+        }
+        let outcome = {
+            let mut positions = self.positions.write().await;
+            let Some(position) = positions.get_mut(id) else {
+                return PositionMark::NotFound;
+            };
+            if position.status.is_terminal() {
+                return PositionMark::Closed(position.clone());
+            }
+            if position.version != expected_version {
+                return PositionMark::Stale(position.clone());
+            }
+            position.last_mark = mark;
+            position.trailing_high_water =
+                Some(position.trailing_high_water.map_or(mark, |h| h.max(mark)));
+            position.updated_at = Utc::now();
+            position.version = position.version.saturating_add(1);
+            PositionMark::Applied(position.clone())
+        };
+        // Published AFTER the lock is released, exactly as `upsert_position`
+        // does: subscribers must never be called while holding the map.
+        if let PositionMark::Applied(position) = &outcome {
+            self.events.publish(AppEvent::PositionUpdate {
+                ts: Utc::now(),
+                position: Box::new(position.clone()),
+            });
+        }
+        outcome
     }
 
     pub async fn all_positions(&self) -> Vec<Position> {
@@ -1560,6 +1656,47 @@ impl AppState {
 
     pub fn orders(&self) -> Option<&std::sync::Arc<crate::oms::OrderManager>> {
         self.orders.get()
+    }
+
+    /// Attach the realized-revenue poster (startup, before modules run).
+    pub fn attach_revenue(&self, poster: std::sync::Arc<crate::billing::revenue::RevenuePoster>) {
+        if self.revenue.set(poster).is_err() {
+            tracing::warn!("platform revenue poster already attached — ignoring");
+        }
+    }
+
+    pub fn revenue(&self) -> Option<&std::sync::Arc<crate::billing::revenue::RevenuePoster>> {
+        self.revenue.get()
+    }
+
+    /// Attach the deployment tracked-wallet registry (startup, before feeds).
+    pub fn attach_wallet_tracker(
+        &self,
+        tracker: std::sync::Arc<crate::trading_repository::wallet_tracker::DeploymentWalletTracker>,
+    ) {
+        if self.wallet_tracker.set(tracker).is_err() {
+            tracing::warn!("wallet tracker already attached — ignoring");
+        }
+    }
+
+    /// The deployment tracked-wallet registry, when attached.
+    pub fn wallet_tracker(
+        &self,
+    ) -> Option<&std::sync::Arc<crate::trading_repository::wallet_tracker::DeploymentWalletTracker>>
+    {
+        self.wallet_tracker.get()
+    }
+
+    /// Attach the durable feed-retry queue (startup, before feeds).
+    pub fn attach_feed_retry(&self, repo: std::sync::Arc<crate::db::feed_retry::FeedRetryRepo>) {
+        if self.feed_retry.set(repo).is_err() {
+            tracing::warn!("feed retry queue already attached — ignoring");
+        }
+    }
+
+    /// The durable feed-retry queue, when attached.
+    pub fn feed_retry(&self) -> Option<&std::sync::Arc<crate::db::feed_retry::FeedRetryRepo>> {
+        self.feed_retry.get()
     }
 
     /// Attach the process shutdown coordinator (startup only).
@@ -2162,5 +2299,212 @@ mod tests {
         assert!(outcome
             .still_disabled_modules
             .contains(&"sniper".to_string()));
+    }
+}
+
+/// A035: the version guard behind copy marks.
+///
+/// The exit sweeper reads a position, spends an RPC round trip fetching a
+/// price, then writes. These tests pin the contract that write depends on:
+/// a mark computed against a superseded record is refused, the live record
+/// survives intact, and a single rebase applies the price without undoing
+/// whatever the concurrent writer committed.
+#[cfg(test)]
+mod mark_version_tests {
+    use super::*;
+    use crate::models::{ExecutionMode, PositionStatus, TradeSource, Venue};
+
+    fn test_state() -> Arc<AppState> {
+        AppState::new(crate::config::AppConfig {
+            raw: crate::config::Config::default(),
+            source_path: None,
+            warnings: Vec::new(),
+        })
+    }
+
+    fn position(id: &str, qty: f64) -> Position {
+        let mut p = Position::new(
+            id.to_string(),
+            TradeSource::Copy,
+            Venue::PumpFun,
+            ExecutionMode::Paper,
+            "MINT".to_string(),
+            "MINT".to_string(),
+            "SOL".to_string(),
+        );
+        p.qty = qty;
+        p.avg_entry = 1.0;
+        p.cost_basis = qty;
+        p
+    }
+
+    #[tokio::test]
+    async fn a_mark_based_on_the_current_version_is_applied() {
+        let state = test_state();
+        state.upsert_position(position("p-1", 10.0)).await;
+        let snapshot = state.position("p-1").await.unwrap();
+        let outcome = state
+            .mark_position_versioned("p-1", snapshot.version, 2.5)
+            .await;
+        let PositionMark::Applied(applied) = outcome else {
+            panic!("expected Applied, got {outcome:?}");
+        };
+        assert_eq!(applied.last_mark, 2.5);
+        assert_eq!(applied.trailing_high_water, Some(2.5));
+        assert_eq!(applied.version, snapshot.version + 1);
+        assert_eq!(applied.qty, 10.0);
+        let stored = state.position("p-1").await.unwrap();
+        assert_eq!(stored.version, applied.version);
+        assert_eq!(stored.last_mark, 2.5);
+    }
+
+    #[tokio::test]
+    async fn a_stale_mark_is_refused_and_changes_nothing() {
+        let state = test_state();
+        state.upsert_position(position("p-1", 10.0)).await;
+        // The sweeper's snapshot, taken before its price round trip.
+        let snapshot = state.position("p-1").await.unwrap();
+        // Meanwhile a mirrored fill doubles the position.
+        state
+            .with_position("p-1", |live| {
+                live.qty = 20.0;
+                live.cost_basis = 20.0;
+            })
+            .await
+            .unwrap();
+        let before = state.position("p-1").await.unwrap();
+        let outcome = state
+            .mark_position_versioned("p-1", snapshot.version, 3.0)
+            .await;
+        let PositionMark::Stale(live) = outcome else {
+            panic!("a superseded version must be refused, got {outcome:?}");
+        };
+        assert_eq!(live.qty, 20.0, "the live record is handed back untouched");
+        let after = state.position("p-1").await.unwrap();
+        assert_eq!(after.version, before.version, "nothing was written");
+        assert_eq!(after.last_mark, before.last_mark);
+        assert_eq!(after.qty, 20.0);
+    }
+
+    #[tokio::test]
+    async fn rebasing_once_preserves_the_concurrent_fill() {
+        let state = test_state();
+        state.upsert_position(position("p-1", 10.0)).await;
+        let snapshot = state.position("p-1").await.unwrap();
+        state
+            .with_position("p-1", |live| {
+                live.qty = 20.0;
+                live.cost_basis = 20.0;
+            })
+            .await
+            .unwrap();
+        let PositionMark::Stale(live) = state
+            .mark_position_versioned("p-1", snapshot.version, 3.0)
+            .await
+        else {
+            panic!("expected Stale");
+        };
+        let PositionMark::Applied(fresh) = state
+            .mark_position_versioned("p-1", live.version, 3.0)
+            .await
+        else {
+            panic!("the rebase must apply");
+        };
+        assert_eq!(fresh.qty, 20.0, "the concurrent fill must survive the mark");
+        assert_eq!(fresh.cost_basis, 20.0);
+        assert_eq!(fresh.last_mark, 3.0);
+        assert_eq!(fresh.trailing_high_water, Some(3.0));
+    }
+
+    #[tokio::test]
+    async fn the_trailing_high_water_mark_never_falls() {
+        let state = test_state();
+        state.upsert_position(position("p-1", 10.0)).await;
+        let v = state.position("p-1").await.unwrap().version;
+        let PositionMark::Applied(high) = state.mark_position_versioned("p-1", v, 10.0).await
+        else {
+            panic!("expected Applied");
+        };
+        let PositionMark::Applied(lower) = state
+            .mark_position_versioned("p-1", high.version, 5.0)
+            .await
+        else {
+            panic!("expected Applied");
+        };
+        assert_eq!(lower.last_mark, 5.0);
+        assert_eq!(
+            lower.trailing_high_water,
+            Some(10.0),
+            "a lower mark must not lower the trailing stop anchor"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_closed_position_is_never_re_marked() {
+        let state = test_state();
+        state.upsert_position(position("p-1", 10.0)).await;
+        let snapshot = state.position("p-1").await.unwrap();
+        state
+            .close_position("p-1", PositionStatus::Closed, "take profit")
+            .await
+            .unwrap();
+        let before = state.position("p-1").await.unwrap();
+        let outcome = state
+            .mark_position_versioned("p-1", snapshot.version, 4.0)
+            .await;
+        let PositionMark::Closed(closed) = outcome else {
+            panic!("a terminal position must refuse the mark, got {outcome:?}");
+        };
+        assert!(closed.status.is_terminal());
+        let after = state.position("p-1").await.unwrap();
+        assert_eq!(after.version, before.version);
+        assert_eq!(after.last_mark, before.last_mark);
+    }
+
+    #[tokio::test]
+    async fn a_missing_position_and_an_unusable_price_are_refused() {
+        let state = test_state();
+        assert!(matches!(
+            state.mark_position_versioned("absent", 0, 1.0).await,
+            PositionMark::NotFound
+        ));
+        state.upsert_position(position("p-1", 10.0)).await;
+        let v = state.position("p-1").await.unwrap().version;
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(
+                matches!(
+                    state.mark_position_versioned("p-1", v, bad).await,
+                    PositionMark::Invalid
+                ),
+                "mark {bad} must be refused"
+            );
+        }
+        let after = state.position("p-1").await.unwrap();
+        assert_eq!(
+            after.version, v,
+            "a refused price must not bump the version"
+        );
+    }
+
+    #[tokio::test]
+    async fn every_state_write_advances_the_version() {
+        let state = test_state();
+        state.upsert_position(position("p-1", 10.0)).await;
+        let first = state.position("p-1").await.unwrap().version;
+        // Even a whole-record upsert built from an older clone advances it.
+        let mut clone = state.position("p-1").await.unwrap();
+        clone.qty = 11.0;
+        state.upsert_position(clone).await;
+        let second = state.position("p-1").await.unwrap().version;
+        assert!(second > first, "{second} must exceed {first}");
+        state.with_position("p-1", |live| live.qty = 12.0).await;
+        let third = state.position("p-1").await.unwrap().version;
+        assert!(third > second);
+        state
+            .close_position("p-1", PositionStatus::Closed, "done")
+            .await
+            .unwrap();
+        let fourth = state.position("p-1").await.unwrap().version;
+        assert!(fourth > third);
     }
 }

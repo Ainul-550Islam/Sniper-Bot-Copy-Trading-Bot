@@ -44,6 +44,284 @@ pub struct Config {
     /// the swap notional and transferred to the vault inside the SAME
     /// transaction as the swap (atomic: fee lands or the swap does not).
     pub platform_fee: PlatformFeeConfig,
+    /// Part A — realized platform revenue posting (the ledger side of the
+    /// fee above). Assessment lives in `[platform_fee]`; this section only
+    /// controls WHEN an assessed fee may be posted as earned revenue.
+    pub platform_revenue: PlatformRevenueConfig,
+    /// Part A — transaction landing routes (tip policy, parallel multi-send,
+    /// provider registry). Every route is opt-in and must be verified.
+    pub landing: LandingConfig,
+    /// Part A — public market data derived from the trade tape (integer
+    /// OHLC candles) plus the token-metadata cache.
+    pub market_data: MarketDataConfig,
+    /// Part A — SaaS billing settlement, including the on-chain (crypto)
+    /// invoice path. Fiat providers keep their own environment secrets.
+    pub billing: BillingConfig,
+}
+
+/// Part A — realized platform revenue posting.
+///
+/// A fee ASSESSED at intent time (`[platform_fee]`, migration 0076/0077) is
+/// not revenue. Revenue is posted only against a proven fact, into
+/// `platform_revenue_ledger` (0081), once per (organization, intent, surface).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PlatformRevenueConfig {
+    /// Post realized revenue rows at all. Off by default: a deployment that
+    /// has not reconciled its fee model must not start claiming revenue.
+    pub enabled: bool,
+    /// Only `confirmed_fill` / `realized_settlement` evidence may be posted
+    /// in live mode. Turning this off is NOT supported by the writer — it
+    /// exists so validation can refuse a config that asks for it.
+    pub confirmed_only: bool,
+    /// Also post paper-mode rows (`evidence_kind = 'paper_model'`). They are
+    /// labelled as paper and can never be reported as live money.
+    pub post_paper: bool,
+    /// Row ceiling for one operator CSV export (`0` = refuse the export).
+    pub csv_max_rows: u64,
+}
+
+impl Default for PlatformRevenueConfig {
+    fn default() -> Self {
+        PlatformRevenueConfig {
+            enabled: false,
+            confirmed_only: true,
+            post_paper: false,
+            csv_max_rows: 100_000,
+        }
+    }
+}
+
+/// Part A — one landing route. A route is usable only when it is enabled,
+/// has an explicit endpoint, and its wire layout has been VERIFIED against
+/// the provider's current documentation or a recorded fixture. There is no
+/// default endpoint: guessing a vendor URL is how funds get sent into a
+/// black hole.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LandingProviderConfig {
+    /// Route label. Must be one of the implemented adapters:
+    /// `jito`, `helius`, `nozomi`, `zeroslot`, `nextblock`, `bloxroute`,
+    /// `astralane`, `blockrazor`.
+    pub name: String,
+    /// Provider endpoint. EMPTY = the route refuses to send.
+    pub url: String,
+    pub enabled: bool,
+    /// The provider's documented request/response layout was checked
+    /// against current docs or a stored fixture. `false` = refuse to send,
+    /// regardless of `enabled` (the `layout_verified` pattern).
+    pub layout_verified: bool,
+    /// Provider-specific minimum tip in lamports (`0` = none documented).
+    /// A tip below a verified minimum is raised to it, never guessed down.
+    pub min_tip_lamports: u64,
+    /// Per-route request timeout. A hung route must fail inside the
+    /// landing window, not after it.
+    pub timeout_ms: u64,
+}
+
+impl Default for LandingProviderConfig {
+    fn default() -> Self {
+        LandingProviderConfig {
+            name: String::new(),
+            url: String::new(),
+            enabled: false,
+            layout_verified: false,
+            min_tip_lamports: 0,
+            timeout_ms: 1_500,
+        }
+    }
+}
+
+/// Part A — dynamic tip policy. Tips are INTEGER lamports; the percentile
+/// input comes from the executor's existing fee/tip oracle.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TipPolicyConfig {
+    /// `fixed` keeps `floor_lamports`; `percentile` follows the observed tip
+    /// distribution clamped to `[floor_lamports, ceiling_lamports]`.
+    pub mode: String,
+    pub floor_lamports: u64,
+    pub ceiling_lamports: u64,
+    /// Tip percentile for `percentile` mode (1..=100).
+    pub percentile: u8,
+    /// Raise the tip toward the ceiling when the previous attempt did not
+    /// land within `escalate_after_ms` (`0` = never escalate).
+    pub escalate_after_ms: u64,
+}
+
+impl Default for TipPolicyConfig {
+    fn default() -> Self {
+        TipPolicyConfig {
+            mode: "fixed".into(),
+            floor_lamports: 0,
+            ceiling_lamports: 1_000_000,
+            percentile: 50,
+            escalate_after_ms: 0,
+        }
+    }
+}
+
+/// Part A — ShredStream-style early transaction intake. Compiled only with
+/// the `shredstream` cargo feature; without the feature an enabled config is
+/// REFUSED by validation instead of silently doing nothing.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ShredstreamConfig {
+    pub enabled: bool,
+    /// gRPC endpoint of the shred proxy. Empty = refuse.
+    pub endpoint: String,
+    /// Regions to subscribe to; empty = the proxy's default.
+    pub regions: Vec<String>,
+    pub auth_token_env: String,
+}
+
+impl Default for ShredstreamConfig {
+    fn default() -> Self {
+        ShredstreamConfig {
+            enabled: false,
+            endpoint: String::new(),
+            regions: Vec::new(),
+            auth_token_env: "SHREDSTREAM_AUTH_TOKEN".into(),
+        }
+    }
+}
+
+/// Part A — landing layer (`[landing]`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LandingConfig {
+    /// Use the landing router instead of the executor's built-in broadcast
+    /// modes. Off by default so an unconfigured deployment is unchanged.
+    pub enabled: bool,
+    /// Routes, in preference order. Empty = the router refuses to send.
+    pub providers: Vec<LandingProviderConfig>,
+    /// Send the SAME signed bytes to every healthy route in parallel and
+    /// take the first acceptance. The signature is identical on every
+    /// route, so this can never produce two different transactions.
+    pub parallel_send: bool,
+    /// How long to wait for the FIRST acceptance before reporting an
+    /// ambiguous outcome to the execution ledger.
+    pub first_ack_timeout_ms: u64,
+    /// Consecutive failures before a route is shed.
+    pub breaker_failure_threshold: u32,
+    /// How long a shed route stays open before one probe is allowed.
+    pub breaker_open_ms: u64,
+    pub tip: TipPolicyConfig,
+    pub shredstream: ShredstreamConfig,
+}
+
+impl Default for LandingConfig {
+    fn default() -> Self {
+        LandingConfig {
+            enabled: false,
+            providers: Vec::new(),
+            parallel_send: true,
+            first_ack_timeout_ms: 2_000,
+            breaker_failure_threshold: 3,
+            breaker_open_ms: 15_000,
+            tip: TipPolicyConfig::default(),
+            shredstream: ShredstreamConfig::default(),
+        }
+    }
+}
+
+/// Part A — public market data (`[market_data]`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MarketDataConfig {
+    /// Build integer OHLC candles from the observed trade tape.
+    pub candles_enabled: bool,
+    /// Timeframes to maintain. Vocabulary: `1s`, `1m`, `5m`, `1h`.
+    pub timeframes: Vec<String>,
+    /// Persist candles to `market_candles` (0083) when a database is
+    /// attached. Off = in-memory ring only.
+    pub persist: bool,
+    /// How often the persistence pump drains changed buckets to the store
+    /// (seconds; minimum 1). A failed write is retained and retried on the
+    /// next pass, never reported as written.
+    pub flush_interval_secs: u64,
+    /// Drop buckets older than this many days (`0` = keep everything).
+    pub retention_days: u64,
+    /// Buckets kept per (mint, timeframe) in memory.
+    pub max_buckets_per_series: usize,
+    /// Emit flat, zero-volume buckets for periods with no trades. They are
+    /// marked `is_gap_fill` and are never evidence of activity.
+    pub gap_fill: bool,
+    /// Fold a late trade into an already-written bucket (bounded by
+    /// `late_correction_ms`) instead of dropping it.
+    pub late_correction_ms: u64,
+    /// Token-metadata cache TTL in seconds (`0` = no caching).
+    pub token_meta_ttl_secs: u64,
+    pub token_meta_max_entries: usize,
+}
+
+impl Default for MarketDataConfig {
+    fn default() -> Self {
+        MarketDataConfig {
+            candles_enabled: false,
+            timeframes: vec!["1m".into(), "5m".into(), "1h".into()],
+            persist: false,
+            flush_interval_secs: 5,
+            retention_days: 30,
+            max_buckets_per_series: 4_096,
+            gap_fill: true,
+            late_correction_ms: 5_000,
+            token_meta_ttl_secs: 3_600,
+            token_meta_max_entries: 4_096,
+        }
+    }
+}
+
+/// Part A — crypto (on-chain) SaaS settlement (`[billing.crypto]`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CryptoBillingConfig {
+    /// Accept on-chain settlement. Off by default; enabling requires a
+    /// verified `pay_to` address and a rate source.
+    pub enabled: bool,
+    /// Settlement chain. Only `solana` has a verified adapter.
+    pub chain: String,
+    /// Settlement asset: `SOL` or `USDC`.
+    pub asset: String,
+    /// Receiving address (base58). EMPTY = the adapter refuses to quote.
+    pub pay_to: String,
+    /// SPL mint for `asset`. EMPTY = refuse (never guessed from a symbol).
+    pub asset_mint: String,
+    pub decimals: u8,
+    /// Confirmations required before an invoice is credited.
+    pub required_confirmations: u32,
+    /// Invoice lifetime in seconds.
+    pub invoice_ttl_secs: u64,
+    /// Where the frozen quote rate comes from. Empty = refuse to quote:
+    /// an unpriced invoice cannot be settled honestly.
+    pub rate_source: String,
+    /// Live network reads (balance/confirmation polling) require the same
+    /// explicit opt-in as the fiat adapters.
+    pub live_env: String,
+}
+
+impl Default for CryptoBillingConfig {
+    fn default() -> Self {
+        CryptoBillingConfig {
+            enabled: false,
+            chain: "solana".into(),
+            asset: "USDC".into(),
+            pay_to: String::new(),
+            asset_mint: String::new(),
+            decimals: 6,
+            required_confirmations: 1,
+            invoice_ttl_secs: 3_600,
+            rate_source: String::new(),
+            live_env: "LIVE_BILLING".into(),
+        }
+    }
+}
+
+/// Part A — SaaS billing (`[billing]`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BillingConfig {
+    pub crypto: CryptoBillingConfig,
 }
 
 /// On-chain platform-fee settings (GAP-MAP P1).
@@ -700,6 +978,160 @@ pub struct SniperConfig {
     pub launch_dataset_chunk_max_bytes: usize,
     /// Recorder channel capacity between the sniper and the writer task.
     pub launch_dataset_channel_capacity: usize,
+    /// Part A — bonding-curve → AMM migration watcher (progress %, final
+    /// stretch, PumpSwap `CreatePool` after completion, per-mint cooldown).
+    pub migration: MigrationWatchConfig,
+    /// Part A — social signal intake (contract-address extraction from
+    /// X/Telegram). Signals are CANDIDATES, never authority to trade.
+    pub social: SocialSignalConfig,
+    /// Part A — third-party risk intelligence providers. Every provider is
+    /// OFF by default and must be explicitly verified before use.
+    pub risk_intel: RiskIntelConfig,
+}
+
+/// Part A — migration watcher (`[sniper.migration]`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MigrationWatchConfig {
+    pub enabled: bool,
+    /// Poll the bonding curve this often while watching (milliseconds).
+    pub poll_interval_ms: u64,
+    /// Curve-progress percentage at which the "final stretch" watcher arms.
+    pub final_stretch_pct: u8,
+    /// After the curve completes, watch for the PumpSwap `CreatePool`
+    /// instruction for this long before giving up (seconds).
+    pub pool_watch_secs: u64,
+    /// Minimum seconds between two migration actions on the SAME mint.
+    pub per_mint_cooldown_secs: u64,
+    /// Act on a completed migration (route the entry to the new pool).
+    /// Off = observe and report only.
+    pub act_on_migration: bool,
+}
+
+impl Default for MigrationWatchConfig {
+    fn default() -> Self {
+        MigrationWatchConfig {
+            enabled: false,
+            poll_interval_ms: 500,
+            final_stretch_pct: 90,
+            pool_watch_secs: 120,
+            per_mint_cooldown_secs: 60,
+            act_on_migration: false,
+        }
+    }
+}
+
+/// Part A — one social source. `layout_verified` gates the parser: an
+/// unverified feed shape is refused, never guessed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SocialSourceConfig {
+    /// `x_feed` or `telegram_channels`.
+    pub kind: String,
+    pub enabled: bool,
+    /// Endpoint / channel handle. Empty = refuse.
+    pub target: String,
+    /// Environment variable holding the credential, when one is needed.
+    pub credential_env: String,
+    /// The feed's payload shape was verified against current docs or a
+    /// recorded fixture. `false` = the source refuses to parse.
+    pub layout_verified: bool,
+    pub poll_interval_secs: u64,
+}
+
+impl Default for SocialSourceConfig {
+    fn default() -> Self {
+        SocialSourceConfig {
+            kind: String::new(),
+            enabled: false,
+            target: String::new(),
+            credential_env: String::new(),
+            layout_verified: false,
+            poll_interval_secs: 15,
+        }
+    }
+}
+
+/// Part A — social signals (`[sniper.social]`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SocialSignalConfig {
+    pub enabled: bool,
+    pub sources: Vec<SocialSourceConfig>,
+    /// Maximum age of a social post for its contract address to be a
+    /// candidate (seconds).
+    pub max_post_age_secs: u64,
+    /// A extracted mint must still pass EVERY sniper gate; a social mention
+    /// never bypasses risk. This flag exists only to make that explicit in
+    /// config review — validation refuses `false`.
+    pub require_all_gates: bool,
+}
+
+impl Default for SocialSignalConfig {
+    fn default() -> Self {
+        SocialSignalConfig {
+            enabled: false,
+            sources: Vec::new(),
+            max_post_age_secs: 120,
+            require_all_gates: true,
+        }
+    }
+}
+
+/// Part A — one risk-intelligence provider.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RiskIntelProviderConfig {
+    /// `rugcheck`, `goplus`, `birdeye` or `dexscreener`.
+    pub name: String,
+    pub enabled: bool,
+    /// API base URL. Empty = refuse (no built-in vendor guess).
+    pub base_url: String,
+    pub api_key_env: String,
+    /// Response schema verified against current docs or a stored fixture.
+    pub layout_verified: bool,
+    pub timeout_ms: u64,
+    /// Consecutive failures before the provider is shed.
+    pub breaker_failure_threshold: u32,
+    pub breaker_open_ms: u64,
+}
+
+impl Default for RiskIntelProviderConfig {
+    fn default() -> Self {
+        RiskIntelProviderConfig {
+            name: String::new(),
+            enabled: false,
+            base_url: String::new(),
+            api_key_env: String::new(),
+            layout_verified: false,
+            timeout_ms: 2_000,
+            breaker_failure_threshold: 3,
+            breaker_open_ms: 30_000,
+        }
+    }
+}
+
+/// Part A — risk intelligence (`[sniper.risk_intel]`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RiskIntelConfig {
+    pub providers: Vec<RiskIntelProviderConfig>,
+    /// When an ENABLED provider cannot answer, treat the gate as failed
+    /// (refuse the entry) rather than skipping it. Defaults to on: an
+    /// enabled check that silently passes is worse than no check.
+    pub fail_closed: bool,
+    /// Cache a provider verdict for this many seconds (`0` = no cache).
+    pub verdict_ttl_secs: u64,
+}
+
+impl Default for RiskIntelConfig {
+    fn default() -> Self {
+        RiskIntelConfig {
+            providers: Vec::new(),
+            fail_closed: true,
+            verdict_ttl_secs: 60,
+        }
+    }
 }
 
 /// One rung of the advanced take-profit ladder (GAP-MAP v2 P2).
@@ -803,6 +1235,9 @@ impl Default for SniperConfig {
             launch_dataset_chunk_max_records: 1_000,
             launch_dataset_chunk_max_bytes: 4 * 1024 * 1024,
             launch_dataset_channel_capacity: 1_024,
+            migration: MigrationWatchConfig::default(),
+            social: SocialSignalConfig::default(),
+            risk_intel: RiskIntelConfig::default(),
         }
     }
 }
@@ -921,6 +1356,81 @@ pub struct CopyConfig {
     /// After a restart, re-seed the dedup facade from the durable
     /// processed-event journal this far back (hours; `0` = off).
     pub recovery_lookback_hours: i64,
+    /// Part A — durable feed replay: persist the per-leader signature cursor
+    /// so a reconnect/restart resumes AFTER the last processed signature
+    /// instead of re-mirroring history or silently skipping a gap.
+    pub durable_replay: bool,
+    /// Part A — leader discovery / scoring (realized PnL only).
+    pub discovery: CopyDiscoveryConfig,
+    /// Part A — tenant tracked-wallet registry (`wallet_tracker`, 0084).
+    pub wallet_tracker: WalletTrackerConfig,
+}
+
+/// Part A — leader discovery (`[copy.discovery]`).
+///
+/// Ranking uses REALIZED PnL from closed round trips only. A wallet below
+/// `min_samples` is never ranked, and wash/self-transfer patterns are
+/// excluded before scoring. Discovery only PROPOSES wallets; following one
+/// still goes through the tenant's own copy configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CopyDiscoveryConfig {
+    pub enabled: bool,
+    /// Recompute leader stats this often (seconds; `0` = never).
+    pub refresh_interval_secs: u64,
+    /// Closed round trips required before a wallet may be scored/ranked.
+    pub min_samples: u32,
+    /// Scoring windows. Vocabulary: `7d`, `30d`, `90d`, `all`.
+    pub windows: Vec<String>,
+    /// Exclude round trips whose legs look like self-transfers / wash trades.
+    pub exclude_wash: bool,
+    /// A round trip whose two legs are closer together than this is treated
+    /// as wash-like (seconds).
+    pub wash_min_hold_secs: u64,
+    /// Maximum candidates returned by one discovery query.
+    pub max_candidates: u32,
+    /// Scoring recipe version, persisted with every derived row so a formula
+    /// change cannot silently restate history.
+    pub method_version: String,
+}
+
+impl Default for CopyDiscoveryConfig {
+    fn default() -> Self {
+        CopyDiscoveryConfig {
+            enabled: false,
+            refresh_interval_secs: 900,
+            min_samples: 20,
+            windows: vec!["7d".into(), "30d".into()],
+            exclude_wash: true,
+            wash_min_hold_secs: 3,
+            max_candidates: 50,
+            method_version: "leader-score-v1".into(),
+        }
+    }
+}
+
+/// Part A — tracked-wallet registry (`[copy.wallet_tracker]`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WalletTrackerConfig {
+    /// Mirror the tenant's watch list into `wallet_tracker` and resume from
+    /// its durable cursor. Off = the configured `copy.wallets` list only.
+    pub enabled: bool,
+    /// Persist the replay cursor after every processed signature.
+    pub persist_cursor: bool,
+    /// How far back a FIRST observation may look (seconds). A wallet with no
+    /// cursor never replays unlimited history.
+    pub initial_lookback_secs: u64,
+}
+
+impl Default for WalletTrackerConfig {
+    fn default() -> Self {
+        WalletTrackerConfig {
+            enabled: false,
+            persist_cursor: true,
+            initial_lookback_secs: 300,
+        }
+    }
 }
 
 impl Default for CopyConfig {
@@ -928,7 +1438,12 @@ impl Default for CopyConfig {
         CopyConfig {
             enabled: false,
             wallets: Vec::new(),
-            feed: "pumpportal".into(),
+            // Part A: the Geyser push feed is the default (lowest latency,
+            // exact amounts, slot truth). PumpPortal is now OPT-IN — it only
+            // sees trades its indexer carries and reports no slot. Without a
+            // `network.geyser_ws_url` the feed degrades to `logs_poll`, which
+            // works on any RPC, so the default is never a silent no-op.
+            feed: "transaction_subscribe".into(),
             poll_interval_ms: 2_000,
             poll_signature_limit: 25,
             slippage_pct: 20.0,
@@ -948,6 +1463,9 @@ impl Default for CopyConfig {
             reconcile_interval_secs: 60,
             reconcile_auto_exit: false,
             recovery_lookback_hours: 24,
+            durable_replay: true,
+            discovery: CopyDiscoveryConfig::default(),
+            wallet_tracker: WalletTrackerConfig::default(),
         }
     }
 }
@@ -1219,6 +1737,22 @@ pub struct TelegramConfig {
     /// Hard cap for Telegram buys per rolling day, in lamports. `0` =
     /// trading cannot attach (fail-closed). Must be >= the per-order cap.
     pub trading_daily_cap_lamports: u64,
+    /// Part A — default UI language for a user with no stored preference.
+    /// Vocabulary: `en`, `bn`. Both locale files must carry identical keys.
+    pub default_language: String,
+    /// Part A — the token-card / paste-CA panel. Read-only market data plus
+    /// the SAME consent-gated trade console; it adds no new money path.
+    pub panel_enabled: bool,
+    /// Part A — maximum age (seconds) of a persisted candle observation the
+    /// panel may show. `0` = never show cached market figures (mint only).
+    /// A stale or gap-fill candle is refused, never rendered as current.
+    pub panel_max_age_secs: u64,
+    /// Part A — lifetime of a signed callback payload (seconds). A tap on an
+    /// expired button is refused, never replayed.
+    pub callback_ttl_secs: u64,
+    /// Part A — callback taps allowed per user per minute (`0` = refuse all
+    /// callbacks, fail-closed).
+    pub callback_rate_limit_per_min: u32,
 }
 
 impl Default for TelegramConfig {
@@ -1244,6 +1778,11 @@ impl Default for TelegramConfig {
             trading_enabled: false,
             trading_max_order_lamports: 0,
             trading_daily_cap_lamports: 0,
+            default_language: "en".into(),
+            panel_enabled: false,
+            panel_max_age_secs: 300,
+            callback_ttl_secs: 120,
+            callback_rate_limit_per_min: 30,
         }
     }
 }
@@ -1411,6 +1950,11 @@ pub struct GlobalRiskConfig {
     /// How often the server reconciles module positions / trades against
     /// the global ledger (seconds; 0 = only at startup).
     pub accounting_reconcile_interval_secs: u64,
+    /// How long an accepted-but-not-yet-settled entry keeps its aggregate
+    /// capacity reserved (seconds). Too short and two concurrent entries can
+    /// both pass a cap; too long and a crashed attempt holds capacity hostage.
+    /// Must exceed the worst-case confirmation window of the slowest venue.
+    pub entry_reservation_ttl_secs: u64,
 }
 
 impl Default for GlobalRiskConfig {
@@ -1432,6 +1976,7 @@ impl Default for GlobalRiskConfig {
             killed_venues: Vec::new(),
             killed_strategies: Vec::new(),
             accounting_reconcile_interval_secs: 60,
+            entry_reservation_ttl_secs: 300,
         }
     }
 }
@@ -2147,6 +2692,11 @@ fn apply_env_overrides(c: &mut Config, w: &mut Vec<String>) {
         c.network.ws_stale_after_ms = v;
     }
 
+    // --- global risk ---
+    if let Some(v) = env_u64("GLOBAL_RISK_ENTRY_RESERVATION_TTL_SECS", w) {
+        c.global_risk.entry_reservation_ttl_secs = v;
+    }
+
     // --- execution ---
     if let Some(v) = env_str("EXECUTION_MODE", w) {
         match v.parse::<ExecutionMode>() {
@@ -2767,6 +3317,159 @@ fn apply_env_overrides(c: &mut Config, w: &mut Vec<String>) {
         }
     }
 
+    // --- Part A: realized platform revenue -------------------------------
+    if let Some(v) = env_bool("PLATFORM_REVENUE_ENABLED", w) {
+        c.platform_revenue.enabled = v;
+    }
+    if let Some(v) = env_bool("PLATFORM_REVENUE_POST_PAPER", w) {
+        c.platform_revenue.post_paper = v;
+    }
+    if let Some(v) = env_u64("PLATFORM_REVENUE_CSV_MAX_ROWS", w) {
+        c.platform_revenue.csv_max_rows = v;
+    }
+
+    // --- Part A: landing routes / tip policy -----------------------------
+    if let Some(v) = env_bool("LANDING_ENABLED", w) {
+        c.landing.enabled = v;
+    }
+    if let Some(v) = env_bool("LANDING_PARALLEL_SEND", w) {
+        c.landing.parallel_send = v;
+    }
+    if let Some(v) = env_u64("LANDING_FIRST_ACK_TIMEOUT_MS", w) {
+        c.landing.first_ack_timeout_ms = v;
+    }
+    if let Some(v) = env_str("LANDING_TIP_MODE", w) {
+        c.landing.tip.mode = v;
+    }
+    if let Some(v) = env_u64("LANDING_TIP_FLOOR_LAMPORTS", w) {
+        c.landing.tip.floor_lamports = v;
+    }
+    if let Some(v) = env_u64("LANDING_TIP_CEILING_LAMPORTS", w) {
+        c.landing.tip.ceiling_lamports = v;
+    }
+    if let Some(v) = env_u64("LANDING_TIP_PERCENTILE", w) {
+        if v <= u8::MAX as u64 {
+            c.landing.tip.percentile = v as u8;
+        } else {
+            w.push(format!(
+                "LANDING_TIP_PERCENTILE: {v} is out of range (1..100)"
+            ));
+        }
+    }
+    if let Some(v) = env_bool("SHREDSTREAM_ENABLED", w) {
+        c.landing.shredstream.enabled = v;
+    }
+    if let Some(v) = env_str("SHREDSTREAM_ENDPOINT", w) {
+        c.landing.shredstream.endpoint = v;
+    }
+
+    // --- Part A: market data ---------------------------------------------
+    if let Some(v) = env_bool("MARKET_DATA_CANDLES_ENABLED", w) {
+        c.market_data.candles_enabled = v;
+    }
+    if let Some(v) = env_list("MARKET_DATA_TIMEFRAMES", w) {
+        c.market_data.timeframes = v;
+    }
+    if let Some(v) = env_bool("MARKET_DATA_PERSIST", w) {
+        c.market_data.persist = v;
+    }
+    if let Some(v) = env_u64("MARKET_DATA_FLUSH_INTERVAL_SECS", w) {
+        c.market_data.flush_interval_secs = v;
+    }
+    if let Some(v) = env_u64("MARKET_DATA_RETENTION_DAYS", w) {
+        c.market_data.retention_days = v;
+    }
+    if let Some(v) = env_u64("MARKET_DATA_TOKEN_META_TTL_SECS", w) {
+        c.market_data.token_meta_ttl_secs = v;
+    }
+
+    // --- Part A: copy replay / discovery / wallet tracker ----------------
+    if let Some(v) = env_bool("COPY_DURABLE_REPLAY", w) {
+        c.copy.durable_replay = v;
+    }
+    if let Some(v) = env_bool("COPY_DISCOVERY_ENABLED", w) {
+        c.copy.discovery.enabled = v;
+    }
+    if let Some(v) = env_u64("COPY_DISCOVERY_MIN_SAMPLES", w) {
+        if v <= u32::MAX as u64 {
+            c.copy.discovery.min_samples = v as u32;
+        } else {
+            w.push(format!("COPY_DISCOVERY_MIN_SAMPLES: {v} is out of range"));
+        }
+    }
+    if let Some(v) = env_bool("COPY_WALLET_TRACKER_ENABLED", w) {
+        c.copy.wallet_tracker.enabled = v;
+    }
+
+    // --- Part A: sniper migration / social / risk intel ------------------
+    if let Some(v) = env_bool("SNIPER_MIGRATION_ENABLED", w) {
+        c.sniper.migration.enabled = v;
+    }
+    if let Some(v) = env_u64("SNIPER_MIGRATION_FINAL_STRETCH_PCT", w) {
+        if v <= 100 {
+            c.sniper.migration.final_stretch_pct = v as u8;
+        } else {
+            w.push(format!(
+                "SNIPER_MIGRATION_FINAL_STRETCH_PCT: {v} is out of range (0..100)"
+            ));
+        }
+    }
+    if let Some(v) = env_bool("SNIPER_SOCIAL_ENABLED", w) {
+        c.sniper.social.enabled = v;
+    }
+    if let Some(v) = env_bool("SNIPER_RISK_INTEL_FAIL_CLOSED", w) {
+        c.sniper.risk_intel.fail_closed = v;
+    }
+
+    // --- Part A: telegram UX ---------------------------------------------
+    if let Some(v) = env_str("TELEGRAM_DEFAULT_LANGUAGE", w) {
+        c.telegram.default_language = v;
+    }
+    if let Some(v) = env_bool("TELEGRAM_PANEL_ENABLED", w) {
+        c.telegram.panel_enabled = v;
+    }
+    if let Some(v) = env_u64("TELEGRAM_PANEL_MAX_AGE_SECS", w) {
+        c.telegram.panel_max_age_secs = v;
+    }
+    if let Some(v) = env_u64("TELEGRAM_CALLBACK_TTL_SECS", w) {
+        c.telegram.callback_ttl_secs = v;
+    }
+    if let Some(v) = env_u64("TELEGRAM_CALLBACK_RATE_LIMIT_PER_MIN", w) {
+        if v <= u32::MAX as u64 {
+            c.telegram.callback_rate_limit_per_min = v as u32;
+        } else {
+            w.push(format!(
+                "TELEGRAM_CALLBACK_RATE_LIMIT_PER_MIN: {v} is out of range"
+            ));
+        }
+    }
+
+    // --- Part A: crypto billing ------------------------------------------
+    if let Some(v) = env_bool("BILLING_CRYPTO_ENABLED", w) {
+        c.billing.crypto.enabled = v;
+    }
+    if let Some(v) = env_str("BILLING_CRYPTO_PAY_TO", w) {
+        c.billing.crypto.pay_to = v;
+    }
+    if let Some(v) = env_str("BILLING_CRYPTO_ASSET", w) {
+        c.billing.crypto.asset = v;
+    }
+    if let Some(v) = env_str("BILLING_CRYPTO_ASSET_MINT", w) {
+        c.billing.crypto.asset_mint = v;
+    }
+    if let Some(v) = env_str("BILLING_CRYPTO_RATE_SOURCE", w) {
+        c.billing.crypto.rate_source = v;
+    }
+    if let Some(v) = env_u64("BILLING_CRYPTO_REQUIRED_CONFIRMATIONS", w) {
+        if v <= u32::MAX as u64 {
+            c.billing.crypto.required_confirmations = v as u32;
+        } else {
+            w.push(format!(
+                "BILLING_CRYPTO_REQUIRED_CONFIRMATIONS: {v} is out of range"
+            ));
+        }
+    }
+
     // --- secrets (env only) ---
     c.secrets.solana_keypair = env_str("SOLANA_KEYPAIR", w)
         .or_else(|| env_str("KEYPAIR_PATH", w))
@@ -2802,6 +3505,395 @@ fn require_finite_config(label: &str, value: f64) -> BotResult<()> {
     } else {
         Err(BotError::config(format!("{label} must be finite")))
     }
+}
+
+/// Part A vocabulary checks. Every list here is CLOSED: an unknown provider,
+/// timeframe, window or language is a config error, never a silent default.
+const LANDING_PROVIDERS: [&str; 8] = [
+    "jito",
+    "helius",
+    "nozomi",
+    "zeroslot",
+    "nextblock",
+    "bloxroute",
+    "astralane",
+    "blockrazor",
+];
+const CANDLE_TIMEFRAMES: [&str; 4] = ["1s", "1m", "5m", "1h"];
+const DISCOVERY_WINDOWS: [&str; 4] = ["7d", "30d", "90d", "all"];
+const RISK_INTEL_PROVIDERS: [&str; 4] = ["rugcheck", "goplus", "birdeye", "dexscreener"];
+const SOCIAL_SOURCE_KINDS: [&str; 2] = ["x_feed", "telegram_channels"];
+const UI_LANGUAGES: [&str; 2] = ["en", "bn"];
+
+/// Reject a duplicate entry in a closed-vocabulary list. Duplicates are a
+/// config bug (two routes with the same name would race each other), not a
+/// harmless repetition.
+fn reject_duplicates(label: &str, values: &[String]) -> BotResult<()> {
+    let mut seen = std::collections::BTreeSet::new();
+    for v in values {
+        let key = v.trim().to_ascii_lowercase();
+        if !seen.insert(key) {
+            return Err(BotError::config(format!(
+                "{label} contains the duplicate entry '{v}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Part A validation: revenue posting, landing routes, market data, copy
+/// discovery, sniper intelligence, Telegram UX and crypto billing.
+///
+/// The governing rule is the repo's `layout_verified` pattern: an enabled
+/// integration whose endpoint or wire layout has not been verified REFUSES
+/// to start. Nothing here guesses a vendor URL, a minimum tip or a schema.
+fn validate_part_a(c: &Config, w: &mut Vec<String>) -> BotResult<()> {
+    // ---- realized platform revenue --------------------------------------
+    let rev = &c.platform_revenue;
+    if !rev.confirmed_only {
+        return Err(BotError::config(
+            "platform_revenue.confirmed_only must be true — an unproven broadcast is not revenue",
+        ));
+    }
+    if rev.enabled && rev.csv_max_rows == 0 {
+        return Err(BotError::config(
+            "platform_revenue.csv_max_rows must be > 0 when platform_revenue.enabled is on",
+        ));
+    }
+
+    // ---- landing ---------------------------------------------------------
+    let landing = &c.landing;
+    if landing.enabled && landing.providers.is_empty() {
+        return Err(BotError::config(
+            "landing.enabled requires at least one [[landing.providers]] entry",
+        ));
+    }
+    if landing.first_ack_timeout_ms == 0 {
+        return Err(BotError::config("landing.first_ack_timeout_ms must be > 0"));
+    }
+    if landing.breaker_failure_threshold == 0 {
+        return Err(BotError::config(
+            "landing.breaker_failure_threshold must be >= 1",
+        ));
+    }
+    if landing.breaker_open_ms == 0 {
+        return Err(BotError::config("landing.breaker_open_ms must be > 0"));
+    }
+    let names: Vec<String> = landing.providers.iter().map(|p| p.name.clone()).collect();
+    reject_duplicates("landing.providers", &names)?;
+    for p in &landing.providers {
+        let name = p.name.trim().to_ascii_lowercase();
+        if !LANDING_PROVIDERS.contains(&name.as_str()) {
+            return Err(BotError::config(format!(
+                "landing.providers: unknown provider '{}' (expected one of {})",
+                p.name,
+                LANDING_PROVIDERS.join("/")
+            )));
+        }
+        if p.timeout_ms == 0 {
+            return Err(BotError::config(format!(
+                "landing.providers[{name}].timeout_ms must be > 0"
+            )));
+        }
+        if p.enabled {
+            if p.url.trim().is_empty() {
+                return Err(BotError::config(format!(
+                    "landing.providers[{name}].url must be set — no endpoint is guessed"
+                )));
+            }
+            if !p.layout_verified {
+                return Err(BotError::config(format!(
+                    "landing.providers[{name}].layout_verified must be true before the route may send \
+                     (verify the provider's current docs or record a fixture first)"
+                )));
+            }
+        }
+    }
+    let tip = &landing.tip;
+    match tip.mode.trim().to_ascii_lowercase().as_str() {
+        "fixed" | "percentile" => {}
+        other => {
+            return Err(BotError::config(format!(
+                "landing.tip.mode = {other:?} — must be \"fixed\" or \"percentile\""
+            )));
+        }
+    }
+    if tip.floor_lamports > tip.ceiling_lamports {
+        return Err(BotError::config(
+            "landing.tip.floor_lamports must be <= landing.tip.ceiling_lamports",
+        ));
+    }
+    if tip.percentile == 0 || tip.percentile > 100 {
+        return Err(BotError::config(
+            "landing.tip.percentile must be in 1..=100",
+        ));
+    }
+    if landing.shredstream.enabled && landing.shredstream.endpoint.trim().is_empty() {
+        return Err(BotError::config(
+            "landing.shredstream.endpoint must be set when landing.shredstream.enabled is on",
+        ));
+    }
+    if landing.shredstream.enabled && !landing.enabled {
+        w.push(
+            "landing.shredstream.enabled is on but landing.enabled is off — intake will not be used"
+                .into(),
+        );
+    }
+
+    // ---- market data -----------------------------------------------------
+    let md = &c.market_data;
+    if md.timeframes.is_empty() {
+        return Err(BotError::config("market_data.timeframes must not be empty"));
+    }
+    reject_duplicates("market_data.timeframes", &md.timeframes)?;
+    for tf in &md.timeframes {
+        if !CANDLE_TIMEFRAMES.contains(&tf.trim().to_ascii_lowercase().as_str()) {
+            return Err(BotError::config(format!(
+                "market_data.timeframes: unknown timeframe '{tf}' (expected {})",
+                CANDLE_TIMEFRAMES.join("/")
+            )));
+        }
+    }
+    if md.max_buckets_per_series == 0 {
+        return Err(BotError::config(
+            "market_data.max_buckets_per_series must be > 0",
+        ));
+    }
+    if md.persist && !md.candles_enabled {
+        return Err(BotError::config(
+            "market_data.persist requires market_data.candles_enabled",
+        ));
+    }
+    if md.candles_enabled && md.flush_interval_secs == 0 {
+        return Err(BotError::config(
+            "market_data.flush_interval_secs must be > 0 when candles_enabled",
+        ));
+    }
+    if md.token_meta_ttl_secs > 0 && md.token_meta_max_entries == 0 {
+        return Err(BotError::config(
+            "market_data.token_meta_max_entries must be > 0 when token_meta_ttl_secs > 0",
+        ));
+    }
+
+    // ---- copy discovery / wallet tracker ---------------------------------
+    let disc = &c.copy.discovery;
+    if disc.min_samples == 0 {
+        return Err(BotError::config(
+            "copy.discovery.min_samples must be >= 1 (an unsampled wallet is never ranked)",
+        ));
+    }
+    if disc.windows.is_empty() {
+        return Err(BotError::config("copy.discovery.windows must not be empty"));
+    }
+    reject_duplicates("copy.discovery.windows", &disc.windows)?;
+    for window in &disc.windows {
+        if !DISCOVERY_WINDOWS.contains(&window.trim().to_ascii_lowercase().as_str()) {
+            return Err(BotError::config(format!(
+                "copy.discovery.windows: unknown window '{window}' (expected {})",
+                DISCOVERY_WINDOWS.join("/")
+            )));
+        }
+    }
+    if disc.method_version.trim().is_empty() {
+        return Err(BotError::config(
+            "copy.discovery.method_version must not be empty",
+        ));
+    }
+    if disc.enabled {
+        if disc.refresh_interval_secs == 0 {
+            return Err(BotError::config(
+                "copy.discovery.refresh_interval_secs must be > 0 when copy.discovery.enabled is on",
+            ));
+        }
+        if disc.max_candidates == 0 {
+            return Err(BotError::config(
+                "copy.discovery.max_candidates must be > 0 when copy.discovery.enabled is on",
+            ));
+        }
+        if !disc.exclude_wash {
+            w.push(
+                "copy.discovery.exclude_wash is off — wash/self-transfer round trips will inflate leader scores"
+                    .into(),
+            );
+        }
+    }
+    if c.copy.wallet_tracker.enabled && c.copy.wallet_tracker.initial_lookback_secs == 0 {
+        return Err(BotError::config(
+            "copy.wallet_tracker.initial_lookback_secs must be > 0 when the tracker is enabled",
+        ));
+    }
+
+    // ---- sniper migration / social / risk intel ---------------------------
+    let mig = &c.sniper.migration;
+    if mig.final_stretch_pct == 0 || mig.final_stretch_pct > 100 {
+        return Err(BotError::config(
+            "sniper.migration.final_stretch_pct must be in 1..=100",
+        ));
+    }
+    if mig.enabled {
+        if mig.poll_interval_ms == 0 {
+            return Err(BotError::config(
+                "sniper.migration.poll_interval_ms must be > 0 when the watcher is enabled",
+            ));
+        }
+        if mig.pool_watch_secs == 0 {
+            return Err(BotError::config(
+                "sniper.migration.pool_watch_secs must be > 0 when the watcher is enabled",
+            ));
+        }
+    }
+    let social = &c.sniper.social;
+    if !social.require_all_gates {
+        return Err(BotError::config(
+            "sniper.social.require_all_gates must be true — a social mention never bypasses a risk gate",
+        ));
+    }
+    if social.enabled && social.sources.is_empty() {
+        return Err(BotError::config(
+            "sniper.social.enabled requires at least one [[sniper.social.sources]] entry",
+        ));
+    }
+    for s in &social.sources {
+        let kind = s.kind.trim().to_ascii_lowercase();
+        if !SOCIAL_SOURCE_KINDS.contains(&kind.as_str()) {
+            return Err(BotError::config(format!(
+                "sniper.social.sources: unknown kind '{}' (expected {})",
+                s.kind,
+                SOCIAL_SOURCE_KINDS.join("/")
+            )));
+        }
+        if s.enabled {
+            if s.target.trim().is_empty() {
+                return Err(BotError::config(format!(
+                    "sniper.social.sources[{kind}].target must be set"
+                )));
+            }
+            if !s.layout_verified {
+                return Err(BotError::config(format!(
+                    "sniper.social.sources[{kind}].layout_verified must be true before the feed is parsed"
+                )));
+            }
+            if s.poll_interval_secs == 0 {
+                return Err(BotError::config(format!(
+                    "sniper.social.sources[{kind}].poll_interval_secs must be > 0"
+                )));
+            }
+        }
+    }
+    let intel = &c.sniper.risk_intel;
+    let intel_names: Vec<String> = intel.providers.iter().map(|p| p.name.clone()).collect();
+    reject_duplicates("sniper.risk_intel.providers", &intel_names)?;
+    for p in &intel.providers {
+        let name = p.name.trim().to_ascii_lowercase();
+        if !RISK_INTEL_PROVIDERS.contains(&name.as_str()) {
+            return Err(BotError::config(format!(
+                "sniper.risk_intel.providers: unknown provider '{}' (expected {})",
+                p.name,
+                RISK_INTEL_PROVIDERS.join("/")
+            )));
+        }
+        if p.timeout_ms == 0 {
+            return Err(BotError::config(format!(
+                "sniper.risk_intel.providers[{name}].timeout_ms must be > 0"
+            )));
+        }
+        if p.breaker_failure_threshold == 0 {
+            return Err(BotError::config(format!(
+                "sniper.risk_intel.providers[{name}].breaker_failure_threshold must be >= 1"
+            )));
+        }
+        if p.enabled {
+            if p.base_url.trim().is_empty() {
+                return Err(BotError::config(format!(
+                    "sniper.risk_intel.providers[{name}].base_url must be set — no endpoint is guessed"
+                )));
+            }
+            if !p.layout_verified {
+                return Err(BotError::config(format!(
+                    "sniper.risk_intel.providers[{name}].layout_verified must be true before the \
+                     provider is queried (current docs or a recorded fixture)"
+                )));
+            }
+        }
+    }
+    if !intel.fail_closed && intel.providers.iter().any(|p| p.enabled) {
+        w.push(
+            "sniper.risk_intel.fail_closed is off while a provider is enabled — an unreachable \
+             provider will SKIP its gate instead of refusing the entry"
+                .into(),
+        );
+    }
+
+    // ---- telegram UX -----------------------------------------------------
+    let tg = &c.telegram;
+    if !UI_LANGUAGES.contains(&tg.default_language.trim().to_ascii_lowercase().as_str()) {
+        return Err(BotError::config(format!(
+            "telegram.default_language = {:?} — must be one of {}",
+            tg.default_language,
+            UI_LANGUAGES.join("/")
+        )));
+    }
+    if tg.callback_ttl_secs == 0 {
+        return Err(BotError::config("telegram.callback_ttl_secs must be > 0"));
+    }
+    if tg.panel_enabled && !tg.enabled {
+        return Err(BotError::config(
+            "telegram.panel_enabled requires telegram.enabled",
+        ));
+    }
+    if tg.enabled && tg.callback_rate_limit_per_min == 0 {
+        w.push(
+            "telegram.callback_rate_limit_per_min = 0 refuses every inline-button tap (fail-closed)"
+                .into(),
+        );
+    }
+
+    // ---- crypto billing --------------------------------------------------
+    let crypto = &c.billing.crypto;
+    if crypto.enabled {
+        if !crypto.chain.trim().eq_ignore_ascii_case("solana") {
+            return Err(BotError::config(
+                "billing.crypto.chain must be \"solana\" — no other chain adapter is verified",
+            ));
+        }
+        if !matches!(
+            crypto.asset.trim().to_ascii_uppercase().as_str(),
+            "SOL" | "USDC"
+        ) {
+            return Err(BotError::config(
+                "billing.crypto.asset must be \"SOL\" or \"USDC\"",
+            ));
+        }
+        if crypto.pay_to.trim().is_empty() {
+            return Err(BotError::config(
+                "billing.crypto.pay_to must be set — an invoice with no receiving address is refused",
+            ));
+        }
+        if crypto.asset_mint.trim().is_empty() {
+            return Err(BotError::config(
+                "billing.crypto.asset_mint must be set explicitly (never derived from a symbol)",
+            ));
+        }
+        if crypto.required_confirmations == 0 {
+            return Err(BotError::config(
+                "billing.crypto.required_confirmations must be >= 1",
+            ));
+        }
+        if crypto.invoice_ttl_secs == 0 {
+            return Err(BotError::config(
+                "billing.crypto.invoice_ttl_secs must be > 0",
+            ));
+        }
+        if crypto.rate_source.trim().is_empty() {
+            return Err(BotError::config(
+                "billing.crypto.rate_source must be set — an unpriced invoice cannot be settled",
+            ));
+        }
+    }
+    if crypto.decimals > 18 {
+        return Err(BotError::config("billing.crypto.decimals must be <= 18"));
+    }
+    Ok(())
 }
 
 /// Sniper-engine specific validation (slippage engine, safety gates, exit
@@ -3326,6 +4418,15 @@ fn validate_ha(c: &Config, w: &mut Vec<String>) -> BotResult<()> {
 /// rates, known venue names, a fraction for the drawdown percentage.
 fn validate_global_risk(c: &Config, w: &mut Vec<String>) -> BotResult<()> {
     let g = &c.global_risk;
+    // The reservation window is a safety bound, not a tuning knob: 0 would
+    // release capacity instantly (two entries could both pass a cap) and an
+    // unbounded value would let one crashed attempt block the deployment.
+    if !(1..=3600).contains(&g.entry_reservation_ttl_secs) {
+        return Err(BotError::config(format!(
+            "global_risk.entry_reservation_ttl_secs must be in 1..=3600 (got {})",
+            g.entry_reservation_ttl_secs
+        )));
+    }
     if g.reference_asset.trim().is_empty() {
         return Err(BotError::config(
             "global_risk.reference_asset must not be empty",
@@ -3643,6 +4744,7 @@ fn validate(c: &Config, w: &mut Vec<String>) -> BotResult<()> {
     validate_polymarket_engine(c, w)?;
     validate_global_risk(c, w)?;
     validate_ha(c, w)?;
+    validate_part_a(c, w)?;
     if c.polymarket.signature_type > 3 {
         return Err(BotError::config(
             "polymarket.signature_type must be 0, 1, 2 or 3",
@@ -4096,6 +5198,7 @@ priority_fee_micro_lamports = 250000
             "killed_venues",
             "killed_strategies",
             "accounting_reconcile_interval_secs",
+            "entry_reservation_ttl_secs",
             // TASK 6 `[ha]` keys.
             "mode",
             "heartbeat_secs",
@@ -5250,5 +6353,368 @@ copy_max_price = 0.95
         )
         .unwrap();
         validate(&c, &mut Vec::new()).expect("no new finite-value range policies");
+    }
+
+    // ------------------------------------------------------------------
+    // Part A — revenue / landing / market data / discovery / intelligence /
+    // Telegram UX / crypto billing configuration boundary
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn part_a_defaults_are_inert_and_validate() {
+        let cfg = Config::default();
+        assert!(!cfg.platform_revenue.enabled);
+        assert!(cfg.platform_revenue.confirmed_only);
+        assert!(!cfg.landing.enabled);
+        assert!(cfg.landing.providers.is_empty());
+        assert!(!cfg.market_data.candles_enabled);
+        assert!(!cfg.copy.discovery.enabled);
+        assert!(!cfg.copy.wallet_tracker.enabled);
+        assert!(!cfg.sniper.migration.enabled);
+        assert!(!cfg.sniper.social.enabled);
+        assert!(cfg.sniper.risk_intel.providers.is_empty());
+        assert!(!cfg.billing.crypto.enabled);
+        assert!(!cfg.telegram.panel_enabled);
+        // Part A flips the copy feed default to the Geyser push feed.
+        assert_eq!(cfg.copy.feed, "transaction_subscribe");
+        assert!(cfg.copy.durable_replay);
+        let mut w = Vec::new();
+        validate(&cfg, &mut w).expect("Part A defaults validate");
+    }
+
+    #[test]
+    fn part_a_example_documents_every_new_section_at_compiled_defaults() {
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config.toml.example");
+        let text = std::fs::read_to_string(&path).expect("example readable");
+        let cfg: Config = toml::from_str(&text).expect("example parses with deny_unknown_fields");
+        let d = Config::default();
+        assert_eq!(cfg.platform_revenue.enabled, d.platform_revenue.enabled);
+        assert_eq!(
+            cfg.platform_revenue.csv_max_rows,
+            d.platform_revenue.csv_max_rows
+        );
+        assert_eq!(cfg.landing.tip.mode, d.landing.tip.mode);
+        assert_eq!(
+            cfg.landing.first_ack_timeout_ms,
+            d.landing.first_ack_timeout_ms
+        );
+        assert_eq!(cfg.market_data.timeframes, d.market_data.timeframes);
+        assert_eq!(cfg.copy.feed, d.copy.feed);
+        assert_eq!(cfg.copy.discovery.min_samples, d.copy.discovery.min_samples);
+        assert_eq!(
+            cfg.copy.discovery.method_version,
+            d.copy.discovery.method_version
+        );
+        assert_eq!(
+            cfg.sniper.migration.final_stretch_pct,
+            d.sniper.migration.final_stretch_pct
+        );
+        assert_eq!(cfg.telegram.default_language, d.telegram.default_language);
+        assert_eq!(cfg.telegram.callback_ttl_secs, d.telegram.callback_ttl_secs);
+        assert_eq!(cfg.billing.crypto.chain, d.billing.crypto.chain);
+        // Every new section is actually present in the example text, so a
+        // serde default can never hide a missing block.
+        for section in [
+            "[platform_revenue]",
+            "[landing]",
+            "[landing.tip]",
+            "[landing.shredstream]",
+            "[market_data]",
+            "[copy.discovery]",
+            "[copy.wallet_tracker]",
+            "[sniper.migration]",
+            "[sniper.social]",
+            "[sniper.risk_intel]",
+            "[billing.crypto]",
+        ] {
+            assert!(
+                text.lines().any(|l| l.trim() == section),
+                "config.toml.example is missing section {section}"
+            );
+        }
+    }
+
+    #[test]
+    fn revenue_posting_cannot_be_unconfirmed() {
+        let mut cfg = Config::default();
+        cfg.platform_revenue.confirmed_only = false;
+        assert!(validate_err(&cfg).contains("confirmed_only"));
+        let mut cfg = Config::default();
+        cfg.platform_revenue.enabled = true;
+        cfg.platform_revenue.csv_max_rows = 0;
+        assert!(validate_err(&cfg).contains("csv_max_rows"));
+    }
+
+    #[test]
+    fn landing_refuses_unverified_or_endpointless_routes() {
+        let mut cfg = Config::default();
+        cfg.landing.enabled = true;
+        assert!(validate_err(&cfg).contains("[[landing.providers]]"));
+
+        // Enabled route, no URL: refuse (never guess an endpoint).
+        let mut cfg = Config::default();
+        cfg.landing.enabled = true;
+        cfg.landing.providers = vec![LandingProviderConfig {
+            name: "jito".into(),
+            enabled: true,
+            layout_verified: true,
+            ..LandingProviderConfig::default()
+        }];
+        assert!(validate_err(&cfg).contains("url must be set"));
+
+        // URL present but layout unverified: still refuse.
+        let mut cfg = Config::default();
+        cfg.landing.enabled = true;
+        cfg.landing.providers = vec![LandingProviderConfig {
+            name: "jito".into(),
+            url: "https://example.invalid".into(),
+            enabled: true,
+            ..LandingProviderConfig::default()
+        }];
+        assert!(validate_err(&cfg).contains("layout_verified"));
+
+        // Verified + endpoint: accepted.
+        let mut cfg = Config::default();
+        cfg.landing.enabled = true;
+        cfg.landing.providers = vec![LandingProviderConfig {
+            name: "jito".into(),
+            url: "https://example.invalid".into(),
+            enabled: true,
+            layout_verified: true,
+            ..LandingProviderConfig::default()
+        }];
+        validate(&cfg, &mut Vec::new()).expect("a verified route validates");
+
+        // Unknown provider name and duplicate names are config errors.
+        let mut cfg = Config::default();
+        cfg.landing.providers = vec![LandingProviderConfig {
+            name: "somevendor".into(),
+            ..LandingProviderConfig::default()
+        }];
+        assert!(validate_err(&cfg).contains("unknown provider"));
+        let mut cfg = Config::default();
+        cfg.landing.providers = vec![
+            LandingProviderConfig {
+                name: "jito".into(),
+                ..LandingProviderConfig::default()
+            },
+            LandingProviderConfig {
+                name: "JITO".into(),
+                ..LandingProviderConfig::default()
+            },
+        ];
+        assert!(validate_err(&cfg).contains("duplicate"));
+    }
+
+    #[test]
+    fn landing_tip_bounds_and_shredstream_endpoint_are_enforced() {
+        let mut cfg = Config::default();
+        cfg.landing.tip.mode = "yolo".into();
+        assert!(validate_err(&cfg).contains("landing.tip.mode"));
+        let mut cfg = Config::default();
+        cfg.landing.tip.floor_lamports = 10;
+        cfg.landing.tip.ceiling_lamports = 5;
+        assert!(validate_err(&cfg).contains("floor_lamports"));
+        let mut cfg = Config::default();
+        cfg.landing.tip.percentile = 0;
+        assert!(validate_err(&cfg).contains("percentile"));
+        let mut cfg = Config::default();
+        cfg.landing.shredstream.enabled = true;
+        assert!(validate_err(&cfg).contains("shredstream.endpoint"));
+    }
+
+    #[test]
+    fn market_data_vocabulary_and_persistence_dependency_are_enforced() {
+        let mut cfg = Config::default();
+        cfg.market_data.timeframes = vec!["2m".into()];
+        assert!(validate_err(&cfg).contains("unknown timeframe"));
+        let mut cfg = Config::default();
+        cfg.market_data.timeframes = vec!["1m".into(), "1m".into()];
+        assert!(validate_err(&cfg).contains("duplicate"));
+        let mut cfg = Config::default();
+        cfg.market_data.persist = true;
+        assert!(validate_err(&cfg).contains("candles_enabled"));
+        let mut cfg = Config::default();
+        cfg.market_data.timeframes.clear();
+        assert!(validate_err(&cfg).contains("must not be empty"));
+    }
+
+    #[test]
+    fn market_data_flush_interval_defaults_and_is_required_when_aggregating() {
+        // Batch 12: the persistence pump needs a real drain interval.
+        assert_eq!(Config::default().market_data.flush_interval_secs, 5);
+        let mut cfg = Config::default();
+        cfg.market_data.candles_enabled = true;
+        cfg.market_data.flush_interval_secs = 0;
+        assert!(validate_err(&cfg).contains("flush_interval_secs"));
+        // Off = the interval is irrelevant, so it must not block startup.
+        let mut off = Config::default();
+        off.market_data.flush_interval_secs = 0;
+        let mut w = Vec::new();
+        let msg = match validate(&off, &mut w) {
+            Ok(()) => String::new(),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            !msg.contains("flush_interval_secs"),
+            "the drain interval must not gate startup while aggregation is off: {msg}"
+        );
+    }
+
+    #[test]
+    fn discovery_requires_a_sample_gate_and_known_windows() {
+        let mut cfg = Config::default();
+        cfg.copy.discovery.min_samples = 0;
+        assert!(validate_err(&cfg).contains("min_samples"));
+        let mut cfg = Config::default();
+        cfg.copy.discovery.windows = vec!["14d".into()];
+        assert!(validate_err(&cfg).contains("unknown window"));
+        let mut cfg = Config::default();
+        cfg.copy.discovery.enabled = true;
+        cfg.copy.discovery.refresh_interval_secs = 0;
+        assert!(validate_err(&cfg).contains("refresh_interval_secs"));
+        let mut cfg = Config::default();
+        cfg.copy.discovery.method_version = "  ".into();
+        assert!(validate_err(&cfg).contains("method_version"));
+    }
+
+    #[test]
+    fn social_and_risk_intel_fail_closed_on_unverified_sources() {
+        let mut cfg = Config::default();
+        cfg.sniper.social.require_all_gates = false;
+        assert!(validate_err(&cfg).contains("require_all_gates"));
+
+        let mut cfg = Config::default();
+        cfg.sniper.social.enabled = true;
+        assert!(validate_err(&cfg).contains("[[sniper.social.sources]]"));
+
+        let mut cfg = Config::default();
+        cfg.sniper.social.sources = vec![SocialSourceConfig {
+            kind: "rss".into(),
+            ..SocialSourceConfig::default()
+        }];
+        assert!(validate_err(&cfg).contains("unknown kind"));
+
+        let mut cfg = Config::default();
+        cfg.sniper.social.sources = vec![SocialSourceConfig {
+            kind: "x_feed".into(),
+            enabled: true,
+            target: "@account".into(),
+            ..SocialSourceConfig::default()
+        }];
+        assert!(validate_err(&cfg).contains("layout_verified"));
+
+        let mut cfg = Config::default();
+        cfg.sniper.risk_intel.providers = vec![RiskIntelProviderConfig {
+            name: "rugcheck".into(),
+            enabled: true,
+            ..RiskIntelProviderConfig::default()
+        }];
+        assert!(validate_err(&cfg).contains("base_url must be set"));
+
+        let mut cfg = Config::default();
+        cfg.sniper.risk_intel.providers = vec![RiskIntelProviderConfig {
+            name: "notavendor".into(),
+            ..RiskIntelProviderConfig::default()
+        }];
+        assert!(validate_err(&cfg).contains("unknown provider"));
+
+        // fail_closed = false with an enabled provider is a loud warning,
+        // not a silent pass.
+        let mut cfg = Config::default();
+        cfg.sniper.risk_intel.fail_closed = false;
+        cfg.sniper.risk_intel.providers = vec![RiskIntelProviderConfig {
+            name: "goplus".into(),
+            enabled: true,
+            base_url: "https://example.invalid".into(),
+            layout_verified: true,
+            ..RiskIntelProviderConfig::default()
+        }];
+        let mut w = Vec::new();
+        validate(&cfg, &mut w).expect("warns instead of refusing");
+        assert!(w.iter().any(|m| m.contains("fail_closed")), "{w:?}");
+    }
+
+    #[test]
+    fn telegram_language_and_panel_dependency_are_enforced() {
+        let mut cfg = Config::default();
+        cfg.telegram.default_language = "fr".into();
+        assert!(validate_err(&cfg).contains("default_language"));
+        let mut cfg = Config::default();
+        cfg.telegram.callback_ttl_secs = 0;
+        assert!(validate_err(&cfg).contains("callback_ttl_secs"));
+        let mut cfg = Config::default();
+        cfg.telegram.panel_enabled = true;
+        assert!(validate_err(&cfg).contains("telegram.enabled"));
+        let mut cfg = Config::default();
+        cfg.telegram.default_language = "bn".into();
+        validate(&cfg, &mut Vec::new()).expect("bn is a supported locale");
+    }
+
+    #[test]
+    fn crypto_billing_refuses_an_unpriced_or_addressless_invoice() {
+        let mut cfg = Config::default();
+        cfg.billing.crypto.enabled = true;
+        // pay_to is the first missing requirement.
+        assert!(validate_err(&cfg).contains("pay_to"));
+        cfg.billing.crypto.pay_to = "SomePubkey".into();
+        assert!(validate_err(&cfg).contains("asset_mint"));
+        cfg.billing.crypto.asset_mint = "SomeMint".into();
+        assert!(validate_err(&cfg).contains("rate_source"));
+        cfg.billing.crypto.rate_source = "verified-price-feed".into();
+        validate(&cfg, &mut Vec::new()).expect("a fully specified crypto config validates");
+        cfg.billing.crypto.required_confirmations = 0;
+        assert!(validate_err(&cfg).contains("required_confirmations"));
+        let mut cfg = Config::default();
+        cfg.billing.crypto.enabled = true;
+        cfg.billing.crypto.chain = "ethereum".into();
+        assert!(validate_err(&cfg).contains("chain"));
+    }
+
+    #[test]
+    fn part_a_unknown_keys_are_rejected_by_strict_serde() {
+        // A typo must fail loudly instead of being silently ignored.
+        let err = toml::from_str::<Config>(
+            r#"
+[landing]
+enable = true
+"#,
+        )
+        .expect_err("deny_unknown_fields must reject 'enable'");
+        assert!(err.to_string().contains("enable"), "{err}");
+        let err = toml::from_str::<Config>(
+            r#"
+[market_data]
+timeframe = ["1m"]
+"#,
+        )
+        .expect_err("deny_unknown_fields must reject 'timeframe'");
+        assert!(err.to_string().contains("timeframe"), "{err}");
+    }
+
+    /// The entry-reservation window is a safety bound: 0 releases capacity
+    /// instantly (two entries could both pass a cap) and an unbounded value
+    /// lets one crashed attempt hold the deployment's capacity hostage.
+    #[test]
+    fn entry_reservation_ttl_is_bounded_and_defaults_to_the_old_window() {
+        assert_eq!(GlobalRiskConfig::default().entry_reservation_ttl_secs, 300);
+        for bad in [0u64, 3601, u64::MAX] {
+            let mut c = Config::default();
+            c.global_risk.entry_reservation_ttl_secs = bad;
+            let mut w = Vec::new();
+            let err = validate_global_risk(&c, &mut w)
+                .expect_err("an out-of-range reservation window must be refused");
+            assert!(
+                err.to_string().contains("entry_reservation_ttl_secs"),
+                "{err}"
+            );
+        }
+        for good in [1u64, 300, 3600] {
+            let mut c = Config::default();
+            c.global_risk.entry_reservation_ttl_secs = good;
+            let mut w = Vec::new();
+            validate_global_risk(&c, &mut w).expect("in-range window is accepted");
+        }
     }
 }

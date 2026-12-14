@@ -330,9 +330,6 @@ mod tests {
     }
 
     fn local_deployment() -> CustodyDeployment {
-        let _guard = crate::custody::test_support::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
         let prev_provider = std::env::var("CUSTODY_PROVIDER").ok();
         let prev_live = std::env::var("LIVE_CUSTODY").ok();
         std::env::remove_var("CUSTODY_PROVIDER");
@@ -355,6 +352,7 @@ mod tests {
 
     #[tokio::test]
     async fn local_boundary_refuses_and_names_the_dependency() {
+        let _env = crate::test_env::PROCESS_ENV.lock().await;
         let deployment = local_deployment();
         assert_eq!(deployment.active, ProviderType::Local);
         let boundary = CustodySignBoundary::new(deployment);
@@ -389,6 +387,7 @@ mod tests {
 
     #[tokio::test]
     async fn suspended_tenant_is_refused_by_policy() {
+        let _env = crate::test_env::PROCESS_ENV.lock().await;
         let boundary = CustodySignBoundary::new(local_deployment());
         let o = org();
         let profile = profile(o, ProviderType::Local);
@@ -415,6 +414,7 @@ mod tests {
 
     #[tokio::test]
     async fn cross_tenant_signer_is_refused() {
+        let _env = crate::test_env::PROCESS_ENV.lock().await;
         let boundary = CustodySignBoundary::new(local_deployment());
         let owner = org();
         let attacker = org();
@@ -440,6 +440,7 @@ mod tests {
 
     #[tokio::test]
     async fn unhealthy_provider_is_refused_before_signing() {
+        let _env = crate::test_env::PROCESS_ENV.lock().await;
         let boundary = CustodySignBoundary::new(local_deployment());
         let o = org();
         let profile = profile(o, ProviderType::Local);
@@ -467,10 +468,8 @@ mod tests {
 
     #[test]
     fn remote_not_opted_in_refuses_before_policy() {
+        let _env = crate::test_env::PROCESS_ENV.blocking_lock();
         // vault posture without LIVE_CUSTODY
-        let _guard = crate::custody::test_support::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
         let prev_provider = std::env::var("CUSTODY_PROVIDER").ok();
         let prev_live = std::env::var("LIVE_CUSTODY").ok();
         std::env::set_var("CUSTODY_PROVIDER", "vault");
@@ -507,6 +506,7 @@ mod tests {
 
     #[tokio::test]
     async fn missing_capability_is_refused() {
+        let _env = crate::test_env::PROCESS_ENV.lock().await;
         let boundary = CustodySignBoundary::new(local_deployment());
         let o = org();
         let profile = profile(o, ProviderType::Local);

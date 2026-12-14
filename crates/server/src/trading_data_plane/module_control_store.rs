@@ -61,9 +61,18 @@ pub struct ModuleControlOverride {
 /// Why a durable control write could not be completed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ControlStoreError {
-    /// The database rejected or could not serve the statement. The string
-    /// is a sanitised description — it never carries row data.
+    /// The write definitively did NOT apply: the database rejected the
+    /// statement (constraint/RLS/syntax), or no connection was ever acquired
+    /// so the statement never ran. The string is a sanitised description —
+    /// it never carries row data.
     Backend(String),
+    /// The write outcome is genuinely UNCERTAIN: a transport failure or a
+    /// commit-phase error means the statement may have committed before the
+    /// connection dropped. The caller must NOT assume the previous state is
+    /// unchanged; it must reconcile the authoritative state before retrying.
+    /// (GAP 124: a storage failure must not assert "not applied" when the
+    /// commit outcome is unprovable.)
+    OutcomeUncertain(String),
 }
 
 impl std::fmt::Display for ControlStoreError {
@@ -72,17 +81,77 @@ impl std::fmt::Display for ControlStoreError {
             ControlStoreError::Backend(detail) => {
                 write!(f, "module control store unavailable: {detail}")
             }
+            ControlStoreError::OutcomeUncertain(detail) => {
+                write!(f, "module control write outcome uncertain: {detail}")
+            }
         }
     }
 }
 
+/// Classify a write error honestly (GAP 124). A database rejection or a
+/// failure to acquire a connection means the statement definitively did not
+/// apply (`Backend`). A transport/IO failure means the statement may have
+/// committed before the connection dropped — the outcome is unknown
+/// (`OutcomeUncertain`), never a false "not applied".
+fn classify_write_error(error: sqlx::Error) -> ControlStoreError {
+    match error {
+        // The server processed and rejected the statement: not applied.
+        sqlx::Error::Database(_) => ControlStoreError::Backend(error.to_string()),
+        // No connection was checked out: the statement never ran.
+        sqlx::Error::PoolTimedOut | sqlx::Error::PoolClosed => {
+            ControlStoreError::Backend(error.to_string())
+        }
+        // Transport failure mid/after send: the write may have landed.
+        _ => ControlStoreError::OutcomeUncertain(error.to_string()),
+    }
+}
+
 impl std::error::Error for ControlStoreError {}
+
+/// What claiming an idempotency token proved (A111).
+///
+/// A control action is a money-safety operation: a client whose request
+/// times out retries, and the retry must not restamp the override as a
+/// second operator action.
+#[derive(Debug, Clone, PartialEq)]
+pub enum IdempotencyClaim {
+    /// This request owns the token: perform the action, then record its
+    /// outcome with [`ModuleControlStore::record_control_token`].
+    Fresh,
+    /// The same action already completed. Replay the recorded outcome
+    /// verbatim; write nothing.
+    Replay(serde_json::Value),
+    /// The same action is being performed right now by another request.
+    /// The caller must retry, not assume an outcome.
+    InFlight,
+    /// The token was already used for a DIFFERENT action. Refused: a token
+    /// names one intent, and silently replaying the old result would answer
+    /// a question the caller did not ask.
+    Conflict,
+}
 
 type CacheKey = (OrganizationId, BotModule);
 
 /// Process-local read-through cache / memory-mode store.
 fn cache() -> &'static Mutex<HashMap<CacheKey, ModuleControlOverride>> {
     static S: OnceLock<Mutex<HashMap<CacheKey, ModuleControlOverride>>> = OnceLock::new();
+    S.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Memory-mode idempotency claims: `(org, module, token)` → the action
+/// fingerprint and the recorded outcome (`None` while in flight).
+///
+/// Only used when no database is attached. `is_durable()` reports that
+/// honestly, and the API tells the caller its token does not survive a
+/// restart or reach another replica.
+type TokenKey = (OrganizationId, BotModule, String);
+
+/// `(action fingerprint, recorded outcome)` per claimed token.
+type TokenEntry = (String, Option<serde_json::Value>);
+type TokenCache = HashMap<TokenKey, TokenEntry>;
+
+fn token_cache() -> &'static Mutex<TokenCache> {
+    static S: OnceLock<Mutex<TokenCache>> = OnceLock::new();
     S.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -107,6 +176,9 @@ fn cache_remove(key: &CacheKey) -> bool {
 /// cache cannot outlive the data it mirrors.
 pub fn reset_cache() {
     if let Ok(mut map) = cache().lock() {
+        map.clear();
+    }
+    if let Ok(mut map) = token_cache().lock() {
         map.clear();
     }
 }
@@ -269,7 +341,7 @@ impl ModuleControlStore {
                 module = module.as_str(),
                 "module control write failed; refusing to report an override that is not durable"
             );
-            ControlStoreError::Backend(e.to_string())
+            classify_write_error(e)
         })?;
 
         let entry = ModuleControlOverride {
@@ -318,13 +390,165 @@ impl ModuleControlStore {
                 error = %e,
                 organization = %org,
                 module = module.as_str(),
-                "module control clear failed; the override is still in effect"
+                "module control clear failed; the write outcome may be uncertain"
             );
-            ControlStoreError::Backend(e.to_string())
+            classify_write_error(e)
         })?;
 
         cache_remove(&key);
         Ok(result.rows_affected() > 0)
+    }
+
+    /// Claim `(org, module, token)` for ONE intended control action (A111).
+    ///
+    /// The claim is taken BEFORE the control write so two simultaneous
+    /// retries cannot both perform it. A crash between claim and record
+    /// leaves an in-flight row, which later retries see as [`IdempotencyClaim::InFlight`]
+    /// — the honest answer, because the outcome genuinely is unknown.
+    ///
+    /// `fingerprint` digests the action (kind + reason). Reusing a token with
+    /// a different fingerprint is [`IdempotencyClaim::Conflict`].
+    pub async fn claim_control_token(
+        &self,
+        org: OrganizationId,
+        module: BotModule,
+        token: &str,
+        fingerprint: &str,
+    ) -> Result<IdempotencyClaim, ControlStoreError> {
+        let Some(db) = &self.db else {
+            let key = (org, module, token.to_string());
+            let mut map = token_cache().lock().map_err(|_| {
+                ControlStoreError::Backend("module control token cache poisoned".to_string())
+            })?;
+            return Ok(match map.get(&key) {
+                None => {
+                    map.insert(key, (fingerprint.to_string(), None));
+                    IdempotencyClaim::Fresh
+                }
+                Some((existing, outcome)) if existing != fingerprint => IdempotencyClaim::Conflict,
+                Some((_, Some(outcome))) => IdempotencyClaim::Replay(outcome.clone()),
+                Some((_, None)) => IdempotencyClaim::InFlight,
+            });
+        };
+
+        let claimed = sqlx::query(
+            "INSERT INTO tenant_module_control_idempotency
+                 (organization_id, module, token, request_fingerprint)
+             VALUES ($1, $2, $3, $4)
+             ON CONFLICT (organization_id, module, token) DO NOTHING
+             RETURNING token",
+        )
+        .bind(org.0)
+        .bind(module.as_str())
+        .bind(token)
+        .bind(fingerprint)
+        .fetch_optional(db.pool())
+        .await
+        .map_err(classify_write_error)?;
+        if claimed.is_some() {
+            return Ok(IdempotencyClaim::Fresh);
+        }
+
+        let row = sqlx::query(
+            "SELECT request_fingerprint, outcome
+               FROM tenant_module_control_idempotency
+              WHERE organization_id = $1 AND module = $2 AND token = $3",
+        )
+        .bind(org.0)
+        .bind(module.as_str())
+        .bind(token)
+        .fetch_optional(db.pool())
+        .await
+        .map_err(|e| ControlStoreError::Backend(e.to_string()))?;
+        let Some(row) = row else {
+            // The claim vanished between the two statements (an operator
+            // pruned it). Treat it as in flight rather than inventing an
+            // outcome; the caller retries.
+            return Ok(IdempotencyClaim::InFlight);
+        };
+        let existing: String = row
+            .try_get("request_fingerprint")
+            .map_err(|e| ControlStoreError::Backend(e.to_string()))?;
+        if existing != fingerprint {
+            return Ok(IdempotencyClaim::Conflict);
+        }
+        let outcome: Option<serde_json::Value> = row
+            .try_get("outcome")
+            .map_err(|e| ControlStoreError::Backend(e.to_string()))?;
+        Ok(match outcome {
+            Some(outcome) => IdempotencyClaim::Replay(outcome),
+            None => IdempotencyClaim::InFlight,
+        })
+    }
+
+    /// Record the outcome the claimed action produced, so a retry replays it
+    /// instead of writing again.
+    pub async fn record_control_token(
+        &self,
+        org: OrganizationId,
+        module: BotModule,
+        token: &str,
+        outcome: &serde_json::Value,
+    ) -> Result<(), ControlStoreError> {
+        let Some(db) = &self.db else {
+            let key = (org, module, token.to_string());
+            let mut map = token_cache().lock().map_err(|_| {
+                ControlStoreError::Backend("module control token cache poisoned".to_string())
+            })?;
+            if let Some(entry) = map.get_mut(&key) {
+                entry.1 = Some(outcome.clone());
+            }
+            return Ok(());
+        };
+        sqlx::query(
+            "UPDATE tenant_module_control_idempotency
+                SET outcome = $4, completed_at = now()
+              WHERE organization_id = $1 AND module = $2 AND token = $3",
+        )
+        .bind(org.0)
+        .bind(module.as_str())
+        .bind(token)
+        .bind(outcome)
+        .execute(db.pool())
+        .await
+        .map_err(classify_write_error)?;
+        Ok(())
+    }
+
+    /// Release a claim whose action FAILED, so the caller's retry can try
+    /// again instead of being told "in flight" forever.
+    ///
+    /// Best effort and deliberately narrow: only an IN-FLIGHT row is removed,
+    /// never a recorded outcome. If this delete itself fails the row stays
+    /// in flight and the API keeps answering 409 — which is still honest.
+    pub async fn release_control_token(
+        &self,
+        org: OrganizationId,
+        module: BotModule,
+        token: &str,
+    ) -> Result<(), ControlStoreError> {
+        let Some(db) = &self.db else {
+            let key = (org, module, token.to_string());
+            let mut map = token_cache().lock().map_err(|_| {
+                ControlStoreError::Backend("module control token cache poisoned".to_string())
+            })?;
+            if matches!(map.get(&key), Some((_, None))) {
+                map.remove(&key);
+            }
+            return Ok(());
+        };
+        sqlx::query(
+            "DELETE FROM tenant_module_control_idempotency
+              WHERE organization_id = $1 AND module = $2 AND token = $3
+                AND outcome IS NULL",
+        )
+        .bind(org.0)
+        .bind(module.as_str())
+        .bind(token)
+        .execute(db.pool())
+        .await
+        .map_err(classify_write_error)?;
+        Ok(())
     }
 
     /// The provenance tag written into `tenant_module_controls.reason` when a
@@ -456,8 +680,13 @@ impl ModuleControlStore {
                 ))
             })?;
         }
+        // A commit-phase failure is genuinely uncertain: the transaction may
+        // have committed before the connection dropped (GAP 124). Never
+        // assert "not applied" here.
         transaction.commit().await.map_err(|error| {
-            ControlStoreError::Backend(format!("kill switch transaction could not commit: {error}"))
+            ControlStoreError::OutcomeUncertain(format!(
+                "kill switch transaction could not commit: {error}"
+            ))
         })?;
         for module in BotModule::TRADING {
             if active {
@@ -710,5 +939,37 @@ mod tests {
         );
         let (state, _) = s.effective_state(a, BotModule::Sniper).await.expect("read");
         assert_eq!(state, "enabled", "A released its own switch");
+    }
+
+    /// GAP 124: a write error is classified by certainty. A definitive
+    /// rejection or a failure to acquire a connection is `Backend` (the
+    /// statement did not apply); a transport failure is `OutcomeUncertain`
+    /// (the write may have committed before the connection dropped).
+    #[test]
+    fn write_errors_are_classified_by_certainty() {
+        assert!(matches!(
+            classify_write_error(sqlx::Error::PoolTimedOut),
+            ControlStoreError::Backend(_)
+        ));
+        assert!(matches!(
+            classify_write_error(sqlx::Error::PoolClosed),
+            ControlStoreError::Backend(_)
+        ));
+        let io = sqlx::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "connection reset mid-commit",
+        ));
+        assert!(matches!(
+            classify_write_error(io),
+            ControlStoreError::OutcomeUncertain(_)
+        ));
+    }
+
+    #[test]
+    fn uncertain_outcome_display_never_claims_not_applied() {
+        let e = ControlStoreError::OutcomeUncertain("commit dropped".into());
+        let s = e.to_string();
+        assert!(s.contains("uncertain"));
+        assert!(!s.to_ascii_lowercase().contains("not applied"));
     }
 }

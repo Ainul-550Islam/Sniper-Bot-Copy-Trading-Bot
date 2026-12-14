@@ -14,7 +14,9 @@ use bot_core::models::BotModule;
 use super::config_store::{read_module, write_module};
 
 use super::authorization_chain::{guard, guard_manage, TradingModuleFamily};
-use super::module_controls::{apply_control, feature_key_for, status_payload, ControlAction};
+use super::module_controls::{
+    apply_control_with_token, feature_key_for, idempotency_token, status_payload, ControlAction,
+};
 use super::orders::{page_request, plane_error};
 use crate::api::ApiState;
 
@@ -232,7 +234,17 @@ pub async fn controls(
         Ok(a) => a,
         Err(response) => return response,
     };
-    apply_control(&state, &auth, BotModule::Polymarket, action).await
+    // A111: a retry of the same intent must not become a second operator
+    // action. The token travels in the Idempotency-Key header or the body.
+    let token = idempotency_token(&headers, &body);
+    apply_control_with_token(
+        &state,
+        &auth,
+        BotModule::Polymarket,
+        action,
+        token.as_deref(),
+    )
+    .await
 }
 
 fn validate_config(body: Value) -> Result<Map<String, Value>, Response> {

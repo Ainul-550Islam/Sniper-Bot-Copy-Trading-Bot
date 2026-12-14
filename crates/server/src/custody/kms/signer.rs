@@ -235,9 +235,6 @@ mod tests {
     }
 
     fn provider_without_network() -> (KmsCustodyProvider, Vec<&'static str>) {
-        let _lock = crate::custody::test_support::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
         std::env::set_var("KMS_KEY_ID", "1234abcd-12ab-34cd-56ef-1234567890ab");
         std::env::set_var("KMS_REGION", "us-east-1");
         std::env::remove_var("AWS_ACCESS_KEY_ID");
@@ -249,6 +246,7 @@ mod tests {
 
     #[tokio::test]
     async fn provider_mismatch_is_refused_before_any_network_call() {
+        let _env = crate::test_env::PROCESS_ENV.lock().await;
         let (provider, _) = provider_without_network();
         let mut record = kms_signer_record(Some("k1"), "");
         record.provider_type = ProviderType::Vault;
@@ -267,6 +265,7 @@ mod tests {
 
     #[tokio::test]
     async fn inactive_signer_is_refused_before_any_network_call() {
+        let _env = crate::test_env::PROCESS_ENV.lock().await;
         let (provider, _) = provider_without_network();
         let mut record = kms_signer_record(Some("k1"), "");
         record.status = CustodyStatus::Suspended;
@@ -279,6 +278,7 @@ mod tests {
 
     #[tokio::test]
     async fn missing_credentials_fail_closed_with_exact_dependency() {
+        let _env = crate::test_env::PROCESS_ENV.lock().await;
         let (provider, missing) = provider_without_network();
         assert!(!missing.is_empty());
         let record = kms_signer_record(Some("k1"), "");
@@ -292,9 +292,7 @@ mod tests {
 
     #[tokio::test]
     async fn missing_key_reference_is_not_configured() {
-        let _lock = crate::custody::test_support::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _env = crate::test_env::PROCESS_ENV.lock().await;
         std::env::remove_var("KMS_KEY_ID");
         std::env::remove_var("AWS_ACCESS_KEY_ID");
         std::env::remove_var("AWS_SECRET_ACCESS_KEY");
@@ -302,7 +300,6 @@ mod tests {
         assert!(!state.key_present);
         let provider = KmsCustodyProvider::new(config);
         let record = kms_signer_record(None, "");
-        drop(_lock); // release the env lock before awaiting
         let err = provider
             .resolve_signer(&record)
             .await
@@ -312,6 +309,7 @@ mod tests {
 
     #[tokio::test]
     async fn health_check_without_configuration_fails_closed() {
+        let _env = crate::test_env::PROCESS_ENV.lock().await;
         let (provider, _) = provider_without_network();
         let err = provider
             .health_check()

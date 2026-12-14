@@ -10,6 +10,1261 @@ fails the release if they ever disagree.
 
 ## [Unreleased]
 
+### Sniper Raydium LaunchLab entry projects the tenant's fee under the LaunchLab venue (2026-11-26, batch 40)
+
+A WIRING batch extending the tenant fee-projection journal (GAP 114) to the sniper's
+Raydium LaunchLab entry route. The LaunchLab entry arm already assessed the atomic
+platform fee and froze the intent-time policy (exactly as the curve arm batch 36
+and the CPMM arm batch 39 wired), but never recorded the tenant's immutable
+projection. It now does.
+
+#### Evidence
+- `evidence/claim-gate/tenant-sniper-launchlab-entry-fee-projection-batch40-2026-11-26.md`.
+  The LaunchLab arm records the projection after the fee + freeze, passing
+  `Venue::RaydiumLaunchLab.as_str()` (the venue parameter is batch 39's; no
+  signature change). `sniper_fee_projection_pg` grows to **11/0**: a factory-built
+  tenant LaunchLab snipe projects one fee (venue raydium-launchlab, surface sniper,
+  paper non-cash, charge sniper-fee:{intent}, frozen intent policy, cross-tenant
+  empty), using a synthetic Fund-status LaunchLab pool fixture built from
+  solana-kit's public encoders (pool state + global config + platform config,
+  canonical vault-authority bump). One inverted witness RED→GREEN: removing the
+  LaunchLab projection call leaves the LaunchLab test red, the other ten green.
+  module-sniper lib +1 hermetic venue test (260). Limits: only the LaunchLab entry
+  route is newly wired and only its Fund-status (open curve) pool (PumpSwap /
+  Raydium AMM v4 / Jupiter entry routes + non-curve exit seams open); sniper fee
+  RECOGNITION (row 111) open; paper-mode mock node + synthetic pool; factory not
+  wired into `main.rs` startup; no multi-process proof; projection writes best
+  effort.
+
+### Sniper Raydium CPMM entry projects the tenant's fee under the CPMM venue (2026-11-26, batch 39)
+
+A WIRING batch extending the tenant fee-projection journal (GAP 114) to the sniper's
+Raydium CPMM entry route. The CPMM entry arm already assessed the atomic platform
+fee and froze the intent-time policy (exactly as the direct-curve arm batch 36
+wired), but never recorded the tenant's immutable projection. It now does.
+
+#### Evidence
+- `evidence/claim-gate/tenant-sniper-cpmm-entry-fee-projection-batch39-2026-11-26.md`.
+  `build_sniper_fee_charge` / `project_tenant_sniper_fee` gain a venue parameter: the
+  charge is attributed to the executing route (`pump.fun` for the curve seams —
+  unchanged; `raydium-cpmm` for the CPMM entry). The deterministic charge id stays
+  intent-derived (venue-agnostic). `sniper_fee_projection_pg` grows to **10/0**: a
+  factory-built tenant CPMM snipe projects one fee (venue raydium-cpmm, surface
+  sniper, paper non-cash, charge sniper-fee:{intent}, frozen exit policy,
+  cross-tenant empty), using a synthetic CPMM pool fixture built from solana-kit's
+  public encoders. One inverted witness RED→GREEN: removing the CPMM projection call
+  leaves the CPMM test red, the other nine green. module-sniper lib +1 hermetic
+  venue test (259). Limits: only the CPMM entry route is newly wired (other entry
+  routes + non-curve exit seams open); sniper fee RECOGNITION (row 111) open;
+  paper-mode mock node + synthetic pool; factory not wired into `main.rs` startup;
+  no multi-process proof; projection writes best effort.
+
+### Sniper take-profit / trailing-stop / kill-switch exits proven to project the fee (2026-11-26, batch 38)
+
+A PROOF batch closing a limit batch 37 recorded: the take-profit, trailing-stop and
+kill-switch triggers use the same `check_exit` → `sell_position` → `sell_on_curve`
+seam batch 37 projection-wired, but only the stop-loss trigger had been driven end
+to end. This drives each of the other three protective triggers through the tenant
+sniper's own sweep. **No product code changed.**
+
+#### Evidence
+- `evidence/claim-gate/tenant-sniper-exit-triggers-fee-projection-batch38-2026-11-26.md`.
+  `sniper_fee_projection_pg` grows to **9/0**: a take-profit exit, a trailing-stop
+  exit and a kill-switch flattening exit each project a distinct tenant fee (venue
+  pump.fun, surface sniper, paper non-cash, charge `sniper-fee:{exit_intent}`,
+  frozen exit policy, cross-tenant empty). One inverted witness RED→GREEN: removing
+  the `sell_on_curve` projection call leaves all four exit-projection tests red
+  (stop-loss + the three new triggers), the other five green. Limits unchanged from
+  batch 37: only the exit direct-curve route; sniper fee RECOGNITION (row 111) open;
+  paper-mode mock node; factory not wired into `main.rs` startup; no multi-process
+  proof; projection writes best effort.
+
+### Sniper exit direct-curve seam projects the tenant's fee (2026-11-26, batch 37)
+
+Batch 36 wired the sniper ENTRY direct-curve fee projection. The sniper EXIT
+direct-curve seam (`sell_on_curve`) assessed an atomic platform fee on the sale
+proceeds and persisted the closed position, but never wrote the acting tenant's
+immutable fee projection (0076). This wires the exit seam, mirroring the entry
+(batch 36) and the copy exit (batch 33), driven end to end by the sniper's own
+protective sweep.
+
+#### Changed
+- **`Sniper::sell_on_curve`** (`crates/module-sniper/src/exit.rs`): records the
+  tenant fee projection on the sale-proceeds notional after the fee instruction,
+  before the exit broadcast (best effort, never fails the exit). The tenant
+  intent-time policy is frozen by the adapter under the tenant write scope.
+- **`TenantSniperExecutor::sweep_once`**
+  (`crates/module-sniper/src/tenant_executor.rs`): a delegator driving ONE
+  protective-exit sweep on the inner sniper, which already carries the
+  factory-bound broadcast guard, position sink and fee-projection sink — so the
+  exit is tenant-scoped end to end.
+
+#### Evidence
+- `evidence/claim-gate/tenant-sniper-exit-fee-projection-batch37-2026-11-26.md`.
+  `sniper_fee_projection_pg` grows to **6/0**: a factory snipe projects the entry
+  fee, then a deterministic stop-loss sweep projects a distinct exit fee (venue
+  pump.fun, surface sniper, paper non-cash, charge `sniper-fee:{exit_intent}`,
+  frozen exit policy, cross-tenant empty); a disabled fee projects nothing on
+  entry or exit. One inverted witness RED→GREEN: removing the exit call leaves the
+  sweeper-exit test red, the other five green. No new adapter/migration; projection
+  ≠ revenue (0081 untouched); operator mode unchanged. Limits recorded: only the
+  exit direct-curve route (other exit seams + entry routes open); sniper fee
+  RECOGNITION (row 111) open; paper-mode stop-loss; factory not wired into
+  `main.rs` startup; no multi-process proof; projection writes best effort.
+
+### Sniper entry direct-curve seam projects the tenant's fee (2026-11-26, batch 36)
+
+Batches 32–35 execution-wired the copy fee-projection journal (entry/exit, curve +
+Jupiter, background sweeper). The sniper surface assessed an atomic platform fee
+and froze the intent-time rate but never wrote the acting tenant's immutable fee
+projection (0076): a tenant's snipes were assessed fees while its own per-surface
+fee statement stayed empty. This wires the sniper ENTRY direct-curve (PumpCurve)
+seam, mirroring the copy entry seam (batch 32).
+
+#### Added
+- **`module-sniper::platform_fee`** (`crates/module-sniper/src/platform_fee.rs`):
+  the `SniperFeeProjection` trait + `FeeProjectionStatus` audit vocabulary, the
+  deterministic `build_sniper_fee_charge` (`sniper-fee:{intent}` identity, policy
+  mirroring `freeze_sniper_fee_policy`, surface Sniper, venue pump.fun) and
+  `project_tenant_sniper_fee` (stamps the acting org, audits the outcome; no-op
+  without a tenant context or bound sink). Two hermetic unit tests.
+- **`TenantSniperFeeProjection`**
+  (`crates/server/src/module_runtime/tenant_sniper_fee_projection.rs`): the
+  PostgreSQL adapter over the tenant intent-policy (0077) + projection
+  (0076/0078) stores, bound to one tenant's write scope; org-asserts, freezes
+  idempotently, records, meters failures. The exact shape of the copy adapter.
+
+#### Changed
+- **`Sniper`** (`crates/module-sniper/src/lib.rs`): a `fee_projection` field +
+  `with_fee_projection` / `set_fee_projection`, carried into the exit-sweeper fork.
+- **`Sniper::prepare`** (`crates/module-sniper/src/entry.rs`): the PumpCurve arm
+  records the projection after the fee instruction + intent-policy freeze, before
+  broadcast (best effort, never fails the snipe).
+- **`TenantSniperExecutor::with_fee_projection`**
+  (`crates/module-sniper/src/tenant_executor.rs`) and **`build_sniper`**
+  (`crates/server/src/module_runtime/tenant_module_factory.rs`): bind the adapter.
+
+#### Evidence
+- `evidence/claim-gate/tenant-sniper-fee-projection-batch36-2026-11-26.md`.
+  New `sniper_fee_projection_pg` **4/0**: a factory snipe projects the tenant's fee
+  (venue pump.fun, surface sniper, paper non-cash, charge `sniper-fee:{intent}`,
+  frozen policy, cross-tenant empty); a replayed launch does not double-project; a
+  disabled fee projects nothing; operator mode with a bound sink projects nothing.
+  One inverted witness RED→GREEN: unbinding the factory sink leaves the two
+  positive tests red, the other two green. No new migration; projection ≠ revenue
+  (0081 untouched); operator mode unchanged. Limits recorded: only the entry
+  direct-curve route (PumpSwap/Jupiter sniper routes + exit seam open); sniper fee
+  RECOGNITION (row 111) open; paper-mode mock node; factory not wired into
+  `main.rs` startup; no multi-process proof; projection writes best effort.
+
+### Background exit sweeper's TP/SL exit proven to project the fee (2026-11-26, batch 35)
+
+Batches 33–34 bound the sweeper's fee-projection sink and wired its Jupiter exit
+seam, but no test drove the background sweeper's own protective exit end to end.
+This closes that proof gap for both the curve and Jupiter routes.
+
+#### Changed
+- **`CopyBot::exit_sweeper()`** (`crates/module-copy/src/lib.rs`): an async builder
+  that constructs the sweeper exactly as `run` binds it — `ExitSweeper::new` +
+  journal guard + fee-projection sink + (tenant mode) tenant broadcast guard, fail
+  closed on a wallet mismatch. `run` now calls it and spawns the result; the
+  fail-closed stop behaviour is unchanged (behaviour-preserving refactor).
+- **`ExitSweeper::set_jupiter`** (`crates/module-copy/src/exit.rs`): swaps the
+  sweeper's Jupiter client so its mark + Jupiter exit can use a scripted quote
+  server offline. Production default unchanged.
+
+#### Evidence
+- `evidence/claim-gate/tenant-copy-sweeper-fee-projection-batch35-2026-11-26.md`.
+  `copy_fee_projection_pg` grows to **9/0**: a deterministic stop-loss sweep
+  projects a distinct exit fee on the curve route (venue pump.fun) and the Jupiter
+  route (venue jupiter), each tied to its own frozen intent policy (cross-tenant
+  empty). One inverted witness RED→GREEN: unbinding the sweeper sink leaves the two
+  sweeper tests red, the other seven green. Limits recorded: paper-mode stop-loss
+  (TP/trailing and the live journal-guard branch not separately driven);
+  sniper/Telegram/Polymarket surfaces open; factory not wired into `main.rs`
+  startup; no multi-process proof; projection writes best effort.
+
+### Copy Jupiter route projects the tenant's fee too (2026-11-26, batch 34)
+
+Batches 32–33 wired the tenant fee projection at the copy ENTRY and EXIT
+direct-curve seams; a graduated token routes the mirror through the Jupiter
+aggregator, whose entry (`buy_via_jupiter`) and exit (`sell_via_jupiter`) assessed
+the fee inside the quote request (a WSOL token-account fee leg) but never
+projected it. This closes that limit for the Jupiter copy route.
+
+#### Changed
+- **Shared route charge builder + Jupiter projection**
+  (`crates/module-copy/src/platform_fee.rs`): `build_route_fee_charge` factors the
+  deterministic `copy-fee:{intent}` identity / policy / assessment;
+  `build_jupiter_fee_charge` carries the aggregator venue + WSOL fee account;
+  `project_tenant_charge` factors the projection terminal with a new
+  `project_tenant_jupiter_fee` wrapper. Same acting-org re-bind, fail-closed
+  adapter and audit vocabulary as the direct route.
+- **Entry + exit Jupiter seams** (`mirror.rs`, `exit.rs`): `buy_via_jupiter` uses
+  the bot's Jupiter client and projects the SOL-input fee; `sell_via_jupiter`
+  takes the projection sink and projects the probe-quote SOL-output fee;
+  `sell_position` threads the sink into the Jupiter branch.
+- **`CopyBot::set_jupiter`** (`lib.rs`): swaps the quote/swap client on a built bot
+  so a factory-built tenant engine can be pointed at a scripted quote server for
+  offline proof. Production default unchanged.
+
+#### Evidence
+- `evidence/claim-gate/tenant-copy-jupiter-fee-projection-batch34-2026-11-26.md`.
+  `copy_fee_projection_pg` grows to **7/0**: a Jupiter entry projects one fee
+  (venue jupiter) and an end-to-end Jupiter exit projects a second, distinct fee
+  tied to its own frozen intent policy (cross-tenant empty). module-copy lib +2
+  hermetic charge tests (156). One inverted witness RED→GREEN: both Jupiter calls
+  removed leaves the two Jupiter tests red, the other five green. Limits recorded:
+  the sniper/Telegram/Polymarket surfaces remain open; the Jupiter proof is
+  paper-mode against a scripted quote server (no verified WSOL leg, no realized
+  revenue); the sweeper's Jupiter exit shares the proven seam but has no dedicated
+  TP/SL PG test; factory not wired into `main.rs` startup; no multi-process proof;
+  projection writes best effort.
+
+### Copy exit seam projects the tenant's fee too (2026-11-26, batch 33)
+
+Batch 32 wired the tenant fee projection at the copy ENTRY direct-curve seam;
+the EXIT seam assessed and froze the exit fee but never projected it, so a
+tenant's mirrored exit incurred a fee its own per-surface statement did not
+show. This closes that limit for the direct-curve exit route.
+
+#### Changed
+- **`sell_position` / `sell_on_curve` thread the projection sink**
+  (`crates/module-copy/src/exit.rs`): the exit direct-curve seam records the
+  acting tenant's fee projection right after the rate freeze, via the same
+  `project_tenant_direct_fee` helper and `TenantCopyFeeProjection` adapter as the
+  entry. The three callers pass it: `mirror_exit` (`event.rs`), `reconcile_exit`
+  (`lib.rs`), and the `ExitSweeper`, which gains its own `fee_projection` field +
+  `set_fee_projection` bound in `CopyBot::run`. No new adapter, no migration.
+
+#### Evidence
+- `evidence/claim-gate/tenant-copy-exit-fee-projection-batch33-2026-11-26.md`.
+  `copy_fee_projection_pg` grows to **5/0**: an end-to-end mirror-exit projects a
+  second, distinct fee tied to the exit's frozen intent policy (cross-tenant
+  empty), and a disabled fee projects nothing on entry or exit. One inverted
+  witness RED→GREEN: the exit-seam call removed leaves only the entry projection;
+  the other four tests stay green. Limits recorded: only the direct-curve copy
+  routes are wired (Jupiter route + sniper/Telegram/Polymarket surfaces open);
+  the sweeper shares the proven seam but was not driven by a dedicated TP/SL PG
+  test; factory not wired into `main.rs` startup; no multi-process proof;
+  projection writes best effort.
+
+### Tenant copy fee projection journal is execution-wired (2026-11-26, batch 32)
+
+The tenant fee PROJECTION journal (`platform_fee_projections`, 0076) existed and
+was tested in isolation, but no execution path wrote it: a tenant's copy mirrors
+were assessed platform fees and froze the intent-time rate, yet the tenant's own
+per-surface fee statement stayed empty. This narrows GAP row 114's "projection
+still not execution-wired" residual for the copy entry direct-curve route.
+
+#### Added
+- **`CopyFeeProjection` trait + `TenantCopyFeeProjection`**
+  (`crates/module-copy/src/platform_fee.rs`,
+  `crates/server/src/module_runtime/tenant_copy_fee_projection.rs`): the acting
+  tenant's immutable fee projection, frozen against the intent-time policy
+  (0077) and recorded through `TenantFeeProjectionStore::record_for_intent`
+  under the tenant's write scope. Best-effort (logged + metered
+  `copy_fee_projection_errors_total`, never fails the mirror); refuses a foreign
+  charge before SQL. A projection is NOT revenue: paper/simulate rows are
+  non-cash, and realized revenue stays the separate confirmation-gated ledger
+  (0081).
+- **`build_direct_fee_charge`**: deterministic `copy-fee:{intent_id}` charge whose
+  policy mirrors the freeze exactly; fail-closed on an out-of-bound rate.
+
+#### Changed
+- **`build_copy` binds the projection** and the entry direct-curve seam
+  (`mirror.rs`) records it right after the rate freeze. Operator mode (no tenant
+  context / no bound sink) is unchanged. No migration (0076/0077 already exist).
+
+#### Evidence
+- `evidence/claim-gate/tenant-copy-fee-projection-batch32-2026-11-26.md`.
+  Hermetic charge tests **2/0** (module-copy lib) + new `copy_fee_projection_pg`
+  **3/0** (factory engines, real PostgreSQL): own-org projection tied to the
+  frozen policy + cross-tenant empty, replay does not double-project, a disabled
+  fee projects nothing. One inverted witness RED→GREEN: the binding removed (the
+  pre-batch shape) leaves the journal unwritten; the disabled-fee test stays
+  green. Limits recorded: only the copy ENTRY direct-curve seam is wired (exit
+  seam, Jupiter route, sniper/Telegram/Polymarket surfaces open); factory not
+  wired into `main.rs` startup; no multi-process proof; projection writes best
+  effort.
+
+### Tenant copy cold-restart book reconstruction (2026-11-26, batch 31)
+
+The operational position book (`AppState`) is in-process memory, so a real
+process restart started empty: the batch-29 signature re-seed claimed nothing,
+and the engine's exit path (`state.find_open(Copy, mint)`) refused the leader's
+sell with `NoPositionToExit` — the tenant kept holding a mirrored token it could
+no longer manage, even though its own durable `positions` row said it was open.
+This closes the cold-restart limit batch 30 recorded.
+
+#### Added
+- **`tenant_copy_restore`** (`crates/server/src/module_runtime/tenant_copy_restore.rs`):
+  `tenant_position_to_core` (fail-closed converter: unknown source/venue/mode/status
+  labels, non-finite figures and negative entry latency refuse that row, metered
+  `copy_book_restore_errors_total{op}`) and `restore_tenant_copy_book` (reads
+  `TenantPositionRead::list_open` under the acting organization's
+  `TradingQueryScope`, keeps only `source == "copy"`, never overwrites a live
+  in-process record, inserts via `state.restore_positions`; a failed read
+  restores nothing).
+
+#### Changed
+- **`build_copy` restores the tenant's book before the executor is built**, so
+  the journal/sink projection and the engine both start from the restored book.
+  The deployment-scoped `PositionRepo::list_open` / `persist::restore` are NOT
+  used (they bind the deployment organization). No migration: the tenant
+  `positions` table already holds every field.
+
+#### Evidence
+- `evidence/claim-gate/tenant-copy-cold-restart-book-batch31-2026-11-26.md`.
+  Hermetic converter tests **3/0** (sniper-suite lib) + new
+  `copy_cold_restart_book_pg` **4/0** (fresh empty operational book, factory
+  engines, real PostgreSQL): restore identity/signature, cold-restart leader
+  exit mirrored into tenant history (2 trade rows, open link closed), another
+  tenant restores/exits nothing (`NoPositionToExit`), a live position is never
+  clobbered. One inverted witness RED→GREEN: the restore call removed (the
+  pre-batch shape) leaves the book empty and the exit refused; the cross-tenant
+  and warm-clobber tests stay green. Limits recorded: factory still not wired
+  into `main.rs` startup; no multi-process proof; the restore is one-shot at
+  build time; journal writes stay best effort.
+
+### Tenant copy journal is durable in PostgreSQL (2026-11-26, batch 30)
+
+The tenant module factory attached the copy accounting sink but never a durable
+journal, so every factory-built copy engine fell back to the in-process
+`MemoryCopyStore`: leaders, processed events and the leader↔follower position
+links lived only for the lifetime of the process. A real restart lost the link
+journal, and the batch-29 entry-fill re-seeding had nothing durable to read.
+This closes the production wiring limit batch 29 recorded.
+
+#### Added
+- **`TenantCopyStore`** (`crates/server/src/module_runtime/tenant_copy_store.rs`):
+  a `module_copy::recovery::CopyStore` over the tenant-scoped copy repositories
+  (`TenantCopyWrite`/`TenantCopyRead`/`TenantCopyEventRepo`) under the acting
+  tenant's write scope. Every write binds the acting organization; every read is
+  scoped to it. Best-effort writes (logged + metered, never fail the trade);
+  reads answer `None` when the backend is unavailable; a `u64` slot/sequence that
+  does not fit `i64` is refused fail-closed.
+- **`TenantCopyWrite::close_link`**: guarded `open → closed/orphaned/mismatch`
+  transition scoped to the acting organization; zero rows → `Ok(false)`.
+
+#### Changed
+- **`build_copy` binds the durable journal before the sink**, so the ownership
+  projection seeds from the tenant's PostgreSQL journal, not the in-process
+  default. No migration: the copy tables are already tenant-local (0029).
+
+#### Evidence
+- `evidence/claim-gate/tenant-copy-durable-journal-batch30-2026-11-26.md`.
+  Hermetic adapter tests **4/0** (sniper-suite lib) + new
+  `copy_durable_journal_pg` **3/0** (factory-built engines, real PostgreSQL, NO
+  shared in-memory store). One inverted witness RED→GREEN: the binding removed
+  (the pre-batch shape) leaves the journal neither durable nor restart-readable;
+  the cross-tenant test stays green. Limits recorded: a cold restart with an
+  EMPTY operational book still needs ledger reconstruction; the factory is still
+  not wired into `main.rs` startup; no multi-process proof; journal writes are
+  best effort.
+
+#### Fixed (test isolation, found during coverage)
+- `leader_discovery_pg::ranked_is_eligible_only_and_deterministic` and
+  `discovery_api::the_ranked_feed_serves_persisted_scorecards_with_provenance`
+  flaked on the shared database: their global TOP-N `ranked` query used a fixed
+  `method_version`, so accumulated eligible rows scoring `>= 500` pushed the
+  seeded `a` (500) past the `LIMIT 100`. Not a copy-journal regression (neither
+  test touches copy code). Each now seeds and ranks under a per-run unique
+  `method_version` namespace; ordering/eligible-only assertions unchanged.
+  Re-runs 2/0 and 8/0.
+- `global_risk_reservation_renewal_pg::an_expired_reservation_stops_consuming_capacity_and_is_purged`
+  asserted the durable reservation window within 0.01 s of the 1.0 s TTL, but
+  `expires_at` is app-side while `created_at` is the DB INSERT time, so the
+  measured window is the TTL minus the app→DB round-trip (read 0.966 s under
+  load). Also unrelated to the copy journal. The sanity-check tolerance was
+  widened to 0.5 s; the expiry behaviour itself is proved by the wait-loop.
+  Re-run 10/0. All three are test-only fixes; the integration surface is green.
+
+### Tenant copy restart re-books its own entry fills (2026-11-26, batch 29)
+
+A restarted tenant copy executor re-projected exits but silently dropped its
+own ENTRY fills. An entry fill is booked before the position exists
+(`position_id: None`), owned only by the mirror signature; the startup
+projection claimed positions from the tenant link journal but never re-seeded
+those signatures. The fills most likely to be in flight when the process
+stopped between broadcast and tenant write were therefore lost from the
+tenant's accounting on restart. This closes the copy crash-restart residual
+B24/B27/B28 recorded.
+
+#### Fixed
+- **`spawn_tenant_projection` re-seeds the mirror signature.** When it claims a
+  journaled link it now also reads the owned position from the position book and
+  claims its non-empty `entry_signature`, so the reconcile pass re-attributes
+  this executor's own entry fills. A position absent from the book seeds nothing
+  (fail-closed). The link's own `entry_signature` is the LEADER's signature and
+  cannot serve here; the follower's lives on the position.
+
+#### Evidence
+- `evidence/claim-gate/tenant-copy-entry-fill-restart-batch29-2026-11-26.md`.
+  New suites: `tenant_entry_fill_restart` **3/0** (hermetic) and
+  `copy_entry_fill_restart_pg` **2/0** (factory-built engine, real mirror, real
+  PostgreSQL). One inverted witness RED→GREEN in both: the re-seeding removed
+  (the pre-batch shape) drops the entry fill while the cross-tenant tests stay
+  green. Limits recorded: the operational book must be available (a cold restart
+  with an empty book still needs ledger reconstruction); the factory does not yet
+  bind a durable `CopyStore` / call `recover_after_restart` in `main.rs`; no
+  multi-process/SIGKILL proof.
+
+### Tenant copy frozen-policy artifact (2026-11-26, batch 28)
+
+A tenant copy mirror decided under a policy — the leader's sizing rule, the
+copy config, the risk envelope, the execution mode — but nothing persisted
+WHICH policy produced the decision. After a hot reload the mirror was
+unexplainable, and replaying the same leader event under a changed policy was
+indistinguishable from the original. This closes the A033 "freeze policy"
+residual Batch 26 recorded.
+
+#### Added
+- **Migration 0091** — `copy_policy_artifacts` (content-addressed,
+  `cpol_` + sha256 of canonical sorted-key JSON) and `copy_event_policy`
+  (one binding per event, composite FK RESTRICT). Both append-only:
+  RLS ENABLE+FORCE, `REVOKE UPDATE/DELETE` from `bot_app`.
+- **`TenantCopyPolicyStore`** (`bot-core`): `freeze` verifies the acting
+  organization, the document shape and that the id IS the document's digest
+  before SQL; an existing artifact must itself hash to its address; an
+  already-decided event replays only when `(policy_id, leader, mode)` are
+  identical — a changed policy is `Conflict`, never an overwrite.
+- **`CopyPolicySnapshot`** (`module-copy`): captures `leader_rule` + `copy`
+  (wallets emptied — other leaders neither change this address nor leak into
+  it) + `risk` + the broadcast-deciding `execution` flags.
+- **`RejectReason::PolicyUnavailable`** (`ALL` 30 → 31), terminal stage
+  `Failed`.
+
+#### Changed
+- **`TenantCopySink::record_policy` is now a required method.** The tenant
+  executor freezes the policy AFTER tenant-local dedup and BEFORE the
+  pipeline can size, build or broadcast. A failed freeze rejects the event
+  (`POLICY_UNAVAILABLE`), releases only the LOCAL sighting so a retry can
+  ask again, records `last_error`, and books nothing. An unfollowed leader
+  freezes nothing (`LEADER_UNKNOWN` as before).
+- **`RepoCopySink`** carries the policy store (5-arg constructor) and
+  persists the freeze through it; `build_copy` wires it.
+
+#### Evidence
+- `evidence/claim-gate/tenant-copy-policy-snapshot-batch28-2026-11-26.md`.
+  New suites: `tenant_policy_freeze` **5/0** (hermetic) and
+  `copy_policy_snapshot_pg` **5/0** (factory-built engine, real mirror, real
+  PostgreSQL), plus 8 unit tests (core 3, copy 5). Three inverted witnesses
+  RED→GREEN: freeze gate removed (the pre-batch shape), digest guard removed
+  (a borrowed address is accepted), conflict turned into an overwrite.
+  Limits recorded: the artifact explains decisions, it does not authorize
+  trades; the B27 ledger/pump/ownership limits are unchanged.
+
+### Tenant copy fill accounting (2026-11-26, batch 27)
+
+A tenant-executed copy mirror reported `FILLED` while the acting organization's
+own trade history stayed empty. The engine books a fill once — into the
+deployment-scoped operational book and the deployment organization's ledger —
+and the tenant sink persisted only `copy_events` and `positions`. The tenant's
+`trades` rows, the data its own PnL reconstruction replays, were never written.
+
+#### Fixed
+- **`TenantCopySink::record_fill` is now a required method.** A sink cannot
+  silently drop tenant accounting by forgetting to implement it.
+- **Fill ownership.** `OwnedPositions` became `OwnedBook`: a fill is offered to
+  this tenant's sink only when it names a position this executor opened (the
+  exit path, including the background sweeper) or carries the signature of this
+  executor's own mirror (the entry path). A `source == Copy` filter alone
+  cross-attributes fills on a shared `AppState`, exactly as it did positions.
+- **Ordering.** `record_trade` publishes the entry fill BEFORE the mirror
+  creates the position and before ownership is claimed, so an event-pump-only
+  projection drops it. A synchronous post-mirror pass books it; a bounded dedup
+  set keeps the double `Fill` publish and lagged-stream replays from repeating
+  writes.
+- **`RepoCopySink` writes the tenant's `trades` row** through `TenantTradeRepo`:
+  organization-scope checked, idempotent on the app-assigned id, a foreign
+  position link refused, a trade id another organization owns is a conflict and
+  never an overwrite. The new `tenant_trade_from_core` mapper preserves the
+  engine's figures and refuses non-finite money and out-of-range integers.
+- **Fail closed.** A fill the sink refuses (or a `Filled` outcome with no trade
+  row in the shared book) records an error, stops the copy module and merges the
+  detail into the event's terminal outcome. Money that moved is never undone.
+
+#### Documentation
+- `global_risk_reservation_renewal_pg.rs` doc §3 no longer claims "There is no
+  renewal RPC" — batch 25 added `RiskStore::renew_entry_reservation`.
+
+#### Evidence
+- `evidence/claim-gate/tenant-copy-fill-accounting-batch27-2026-11-26.md`.
+  New suites: `tenant_fill_accounting` **5/0** (hermetic) and
+  `copy_tenant_fill_accounting_pg` **4/0** (factory-built engine, real mirror,
+  real PostgreSQL). Three inverted witnesses RED→GREEN: no projection at all
+  (the pre-batch shape), ownership filter removed, sink acknowledging without
+  writing. Limits recorded: the global ledger stays deployment-scoped, a shared
+  deployment persistence pump can still claim the same global `trades.id` first
+  (the tenant append then conflicts and fails closed), and copy still has no
+  persisted frozen-policy artifact.
+
+### Gap table re-verified against the tree (2026-11-26, batch 26)
+
+No product code changed. Four gap rows still described the tree as it was on
+2026-11-09; two named defects that later batches had already fixed. A gap table
+that understates what is closed misleads a hand-off as much as one that overstates
+it, so each status was re-derived from the current source and a fresh run.
+
+#### Changed
+- **Tenant copy shared-position projection isolation → DONE.** The projection now
+  asserts ownership before forwarding: an `OwnedPositions` set claimed only where
+  the executor produced the position id, filtered in both the event pump and the
+  full snapshot, seeded at startup from the tenant-scoped link journal (an
+  unreadable journal seeds nothing). Polymarket mirrors it with the order journal.
+  The old unsafe witness was **inverted, not deleted** —
+  `a_shared_app_state_position_is_projected_into_neither_tenant_sink`.
+  Runs: `tenant_execution` 13/0, `tenant_position_isolation` 4/0. Residual recorded:
+  ownership is an in-process set seeded from a tenant-scoped journal, not a column
+  on `Position`.
+- **Risk oracle completeness and aggregate snapshot → DONE.** `db/claims.rs` pins
+  `REPEATABLE READ READ ONLY` before any read, so completeness and the PnL
+  aggregate cannot straddle two snapshots, and a failure to pin fails closed.
+  Run: `risk_oracle_snapshot_pg` 4/0.
+- **Copy / Polymarket `tenant_executor.rs` → PARTIAL, re-scoped.** Both files exist
+  (737 / 906 lines) and are tested. The vague "missing" claims were replaced with
+  what the source actually shows: copy takes config as a per-call snapshot (no
+  persisted frozen-policy artifact) and books fills once through the shared engine
+  rather than re-posting; Polymarket estimates and compares builder fees but has
+  **no posting path at all**, so builder revenue is never recognized.
+
+#### Notes
+- OPEN rows fell from 7 to **3** (image digests and Polymarket builder revenue are
+  external-dependency rows; exhaustive review remains unestablished). Inventory:
+  139 rows — DONE 82 / OPEN 3 / PARTIAL 38 / other 16.
+- "DONE" here means the named defect is closed and re-proven locally, not that the
+  surrounding feature is exhaustively verified. No live venue, chain or funded
+  wallet was used. See `evidence/claim-gate/stale-open-rows-batch26-2026-11-26.md`.
+
+### Entry-risk reservations are renewable leases (2026-11-26, batch 25)
+
+GAP row "Global-risk reservations and switch durability" — the reservation half is
+closed. An accepted entry reserves aggregate capacity before any position exists;
+that reservation had a fixed expiry and **nothing renewed it**.
+
+#### Fixed
+- **An in-flight entry could lose its capacity mid-trade.** The lease expired after
+  `global_risk.entry_reservation_ttl_secs` (default 300s) while the entry was still
+  waiting: `reserved_entry_usage` skips expired entries and
+  `DbRiskStore::active_entry_reservations` **deletes** expired rows. Meanwhile
+  `execution.send_retries` (1..=5) × `execution.confirm_timeout_ms` (default 60s, no
+  upper bound) reaches or exceeds that window. A second replica was then admitted
+  against capacity that was still committed — over-admission of the aggregate cap.
+  Proved against real PostgreSQL before the fix: with a live holder and a 1s
+  window, the second replica was admitted.
+- `RiskStore::renew_entry_reservation(id, expires_at)` is now a CAS on a
+  **still-active** row; a late renewal returns `false` and never resurrects a purged
+  row. `GlobalRiskReservation::renew()` extends the local book and the durable row;
+  `with_heartbeat()` returns a `ReservationHeartbeat` renewing every `ttl/3` that
+  holds only a **weak** reference to the lease, so it cannot outlive its entry.
+  Dropping it aborts the task and releases the capacity.
+- **All three entry paths hold the heartbeat:** sniper (`Approved._reservation`,
+  across the confirmation wait), copy (`process_event`, across the mirror buy's
+  confirmation wait) and Polymarket (`process_signal`, across `POST /order` — not
+  across settlement).
+- **A lost lease fails closed.** A renewal that fails while the lease is still held
+  refuses new entries with the new reason `reservation_lease_lost`
+  (`RiskCode::GlobalUnavailable`) until a renewal succeeds. The concern is tracked
+  **per reservation**, so a healthy renewal of one entry does not clear another's,
+  and a finished entry clears its own. Metrics
+  `global_risk_reservation_renewed_total` / `..._renewal_lost_total`.
+
+#### Notes
+- This reverses a documented decision ("There is no renewal RPC"), so the crash
+  path had to survive it: the existing crash test simulates death with
+  `std::mem::forget`, which never runs `Drop`. A detached timer holding the lease
+  would have renewed forever and broken that model. The heartbeat is weak and
+  holder-owned, and the crash test spawns no heartbeat at all — it **passes
+  unchanged**.
+- Not established: multi-process / multi-host / `SIGKILL` behaviour, live venue or
+  chain latency, and Polymarket capacity across settlement. See
+  `evidence/claim-gate/reservation-lease-batch25-2026-11-26.md` §5.
+
+#### Tests
+- `global_risk_reservation_renewal_pg` **10/0** over real PostgreSQL — five new:
+  a live holder keeps capacity past the original TTL, a late renewal never
+  resurrects a purged lease, a lost renewal refuses new entries until one succeeds,
+  a healthy renewal does not clear another entry's lost lease, and the heartbeat
+  stops when the guard drops.
+- New `reservation_lease.rs` in each of sniper, copy and polymarket (1/0 each),
+  driving the real entry path with a 1s window. **RED for each** with only
+  `.with_heartbeat()` removed from that module.
+- New `post_delay_ms` knob on the Polymarket mock venue models a slow CLOB post.
+
+### Token decimals, graduated copy routing, unresolved-exit evidence (2026-11-26, batch 24)
+
+GAP row 108 — "copy exits assume six decimals" — is closed, and testing it uncovered
+a second defect: the copy aggregator path could never run at all.
+
+#### Fixed
+- **Marks and copy order sizing assumed 6 decimals.** pump.fun curve mints have 6;
+  graduated mints keep whatever decimals they were created with. The quote
+  reference for "one whole token" and the copy sell/buy raw conversion were both
+  hard-coded to `1_000_000`. For a 9-decimal mint the mark read **0.002 SOL instead
+  of 2.0** — a 1000× understatement that makes a healthy position look like a 99.9%
+  loss and fires the stop-loss; for a 2-decimal mint it is 10⁴× too high and fires
+  take-profit. Worse, the sell was **sized** wrong: a 2-whole-token holding asked the
+  aggregator for `2_000_000` raw instead of `2_000_000_000` — 0.1% of the holding —
+  and then booked the position closed. New `bot_core::maths::one_whole_token_raw`
+  (saturating) plus `exit_base_decimals()` in `module-copy/src/exit.rs`: the curve
+  branch uses the named protocol invariant `PUMP_CURVE_DECIMALS`, the graduated
+  branch reads `rpc.token_decimals`, and an unreadable mint is an error, never a
+  fallback guess. Both `MARK_REFERENCE_RAW` constants are gone; the sniper mark
+  follows the same rule. The mirrored Jupiter buy reads the chain before booking.
+- **The graduated copy exit and buy were unreachable.** `PumpContext::load` is the
+  strict loader and returns `Err` on `CurveRefusal::Graduated`, but both copy money
+  paths called it *before* branching on `ctx.curve.complete` to pick Jupiter. A copy
+  position in a graduated token could not be sold; the sweeper retried a permanent
+  error every round. Both now use `load_observed` and refuse only
+  `CurveRefusal::EmptyReserves`, where no price exists.
+- **A rule-driven ambiguous exit left no durable evidence.** `ExitSweeper` recorded
+  an unproven exit broadcast only in an in-process latch, so after a restart
+  reconciliation — which reads the copy journal, not the execution ledger — reported
+  no `UnresolvedExit` finding and auto-exit stayed armed. The sweeper now writes a
+  durable `copy_events` row (`sell`/`AMBIGUOUS`, position and intent named, `leader`
+  empty so it cannot impersonate a leader sale) before latching, and reports a
+  journal error if the write fails.
+
+#### Notes
+- The working hypothesis that this journal gap allowed a **double sale** after
+  restart was tested and is **false**: `sell_position` already refuses while the
+  execution ledger holds a live exit for the wallet+mint, and the server rehydrates
+  that ledger at startup. An inverted witness with the journal write removed still
+  blocked the second sale. The proven effects are the reconciliation finding and an
+  independent durable input for the degraded ledger-restore path.
+- Not established: live venue behaviour, transfer-fee/Token-2022 hook mints, rolling
+  upgrade with lease expiry, and a real process restart against PostgreSQL.
+  See `evidence/claim-gate/token-decimals-batch24-2026-11-26.md` §5.
+
+#### Tests
+- New `crates/module-copy/tests/exit_decimals.rs` (5/0): 9-decimal mark = 2.0 SOL with
+  a `1_000_000_000` quote reference, 6-decimal control unchanged, 2-decimal case,
+  curve marks issue no quote, and a graduated exit sized `2_000_000_000` raw through
+  the real exit path.
+- New `intent_execution::sweeper_ambiguous_exit_is_reconcilable_after_a_restart`
+  (suite 29/0).
+- Witnesses: mark reference reverted ⇒ 9dp/2dp fail while the 6dp control and curve
+  pass; sizing reverted ⇒ `[2000000, 2000000]`; strict load restored ⇒ `[]` (no quote
+  issued); journal write removed ⇒ 0 rows and a reconciler report of `[]`.
+- Copy regression sweep 15 targets **108/0**; copy lib 147/0, sniper lib 256/0,
+  core lib 899/0, `distributed_integration` 4/0, sniper `exit_sweeper` 5/0.
+
+### One verdict for a reconciled entry (2026-11-26, batch 23)
+
+GAP row 107 / ledger A067 — "sweeper classifies every Reconciled state as held
+without examining failure" — is closed. `Reconciled` is a **verdict**: the chain
+was asked about a signature and answered, and the answer is the record's
+`failure` class. Two copies of `entry_fate` read only the state, so an entry the
+chain proved never landed stayed in the position book.
+
+#### Fixed
+- **A proven-absent entry was marked to market and sold.** With the old rule the
+  sniper sweeper treated a reconciled-as-failed entry as a holding: the inverted
+  witness books `StoppedOut` with a realized loss of `-0.00806113` SOL on tokens
+  that never existed. The question now lives in ONE place —
+  `ExecutionRecord::provably_not_landed()` (failed / expired / reconciled **with**
+  a failure class) and `landed()` (confirmed / reconciled **without** one) in
+  `crates/core/src/execution/mod.rs`. `can_rearm()` delegates to the same
+  predicate, so re-arming and position fate cannot disagree. `entry_fate` in
+  `module-sniper/src/exit.rs` and `module-copy/src/recovery.rs` takes the
+  **record**, not the state, and both classify through core.
+- **Copy recovery reconstructed holdings out of proven failures.** The
+  unbooked-fill review accepted `Confirmed | Reconciled` without reading the
+  failure class, so an AMBIGUOUS journal event that reconciliation settled as
+  *failed* was turned back into a position. It now skips any record that
+  `provably_not_landed()`, and plans `CleanupFailedEntry` for the phantom.
+- **Copy reconciliation auto-sold an entry that never landed.** The A035 guard
+  vetoed `MirrorExit` only for `EntryFate::Unknown`. `EntryFate::Failed` now joins
+  it: the finding stays `leader_exited_we_hold` with action `Flag` and the detail
+  "our entry never landed … recovery owns the cleanup", so reconciliation does
+  not race `CleanupFailedEntry`.
+- **A failed RLS run poisoned the global audit chain for every later suite.**
+  `rls_isolation` seeds audit rows with placeholder hashes and deletes them at
+  the end; when it failed partway (as it did in batch 22 under a wrong login
+  role) those rows stayed and `db_integration::audit_chain_*` then reported
+  tampering this test had written. Both suites now clear those placeholders on
+  entry (`clear_foreign_placeholder_rows()` in `db_integration`), keyed on the
+  placeholder pair only — never a real event. Re-runnability was proved by
+  injecting a placeholder by hand and re-running: `audit_chain` **3/0**.
+- **`migrations_apply_clean` is not re-runnable against a migrated database.**
+  Its contract is to refuse one that already holds objects, so the coverage
+  runner now recreates the empty `bot_migrations` database immediately before
+  that target instead of reporting a false failure.
+
+#### Added
+- `crates/module-sniper/tests/reconciled_failure_fate.rs` (A067's named harness,
+  2 tests) drives the real `reconcile_signature` path against the mock node and
+  asserts both the position status and the broadcast counter.
+- Every new test is paired with its **landed control**, so a blanket "never
+  sell / never hold" regression cannot pass: sniper retire ↔ sniper hold, copy
+  flag ↔ copy mirror, recovery cleanup-only ↔ review-still-happens.
+- `the_reconciled_verdict_is_decided_by_its_failure_class` walks all 8 execution
+  states × 5 failure classes and pins `provably_not_landed`, `landed`,
+  `can_rearm`, and the invariant that nothing is both landed and proven absent.
+
+#### Verification
+- New/affected harnesses: sniper `reconciled_failure_fate` **2/0**, sniper
+  `exit_sweeper` **5/0**, sniper `--lib exit::` **5/0**, copy `reconciliation`
+  **10/0**, copy `--lib recovery::` **11/0**, core `--lib execution::` **39/0**.
+- **RED** with the state-only rule re-injected into core: 4 tests fail across 3
+  harnesses (sniper sells the phantom; copy mirrors the exit; recovery plans no
+  cleanup and reconstructs the position). Witness reverted, all green again.
+- `cargo test --workspace --lib` ⇒ **3472 / 0 / 0** (8 suites, exit 0).
+- **Full integration coverage re-run from a fresh TSV: 229 / 229 targets exit 0
+  — 1386 passed / 0 failed / 0 ignored**, 10 `NOT_RUN` lines in the 5 live-gated
+  targets. With the lib run that is **4858 passing, 0 failures**. The first pass
+  found 4 state/contract drifts (audit-chain placeholders, a migrated
+  `bot_migrations`, a stale `rust_files` manifest count, and `rls_isolation`'s
+  base role); each was fixed at its source and re-run green.
+- **Final gates 13 / 13 exit 0** — fmt, fmt --check, clippy --workspace
+  --all-targets -D warnings, generate-stats, sync-doc-stats,
+  regen-open-remaining, regen-snapshot-manifest, update-release-manifest,
+  verify-package-clean, verify-migration-graph, audit-test-env-guards,
+  export-openapi --check, check-protocol-drift.
+- Evidence: `evidence/claim-gate/entry-fate-batch23-2026-11-26.md`.
+- No live chain or venue was contacted; live round-trip suites stay `NOT_RUN`.
+
+#### Documentation
+- `docs/SNIPER-ENGINE.md` §8, `docs/COPY-TRADING-ENGINE.md` (A035 section) and
+  `docs/COPY-TRADING-RECOVERY.md` row F now state the record-based rule and name
+  the shared core predicates.
+- `GAP-MISSING-FILES.md` row 107 → DONE; `docs/OPEN-REMAINING.md` and
+  `docs/GAP-INVENTORY.csv` regenerated (**139 rows: DONE 80 / OPEN 9 /
+  PARTIAL 34 / other 16**).
+
+### Money-path correctness: the last six Part-A gaps closed (2026-11-26)
+
+Part A batch 22 closes A026, A027, A029, A045, A046, A051 and A124–A127, and
+re-runs the batch-21 PostgreSQL suites for real. The requirement ledger now
+reads **DONE 167 · REFUSED 3 · RUN 1 = 171, with 0 MISSING and 0 PARTIAL**. The
+three refusals (A059, A060, A066) are deliberate: an unverified venue
+layout/endpoint is refused rather than guessed. No live chain or venue was
+contacted — every broadcast in this batch went to a scripted local mock.
+
+#### Fixed
+- **Tenant broadcast-guard vetoes were invisible in the tenant counters.** Both
+  `module-copy/src/tenant_executor.rs` and `module-sniper/src/tenant_executor.rs`
+  decided whether a rejection was a guard veto by searching the detail text for
+  the prose `"tenant broadcast denied"`. No producer emits that string any more:
+  the guard returns `TenantBroadcastDeny::detail()`, which leads with a stable
+  machine label (`runtime_fenced:`, `signer_inactive:`, `wallet_mismatch:`, …).
+  Every veto — a rotated runtime, a revoked signer, a foreign wallet — was
+  therefore counted as an ordinary rejection, and `guard_denied` stayed **0**
+  forever. Classification now goes through
+  `solana_kit::tenant_broadcast_guard::is_tenant_broadcast_denial()`, keyed on the
+  published `TENANT_DENY_LABELS`, with unit tests that fail if a new deny variant
+  is not published or if the classifier starts matching prose. Two negative
+  assertions that had become vacuous (`tenant_signing_boundary`,
+  sniper `tenant_execution`) use the classifier too.
+- **A tenant's copy position could be projected into another tenant's book
+  (A045, limitation #22).** Both tenant executors now claim the positions they
+  themselves opened and seed that set from their own recovery; the projection
+  pump forwards only claimed ids. Proven with two organizations following the
+  SAME leader and mint on one position-bearing shared `AppState`, plus an
+  inverted witness that reproduces the old cross-attribution when ownership is
+  removed.
+- **The risk oracle read completeness and its sum in two snapshots (A027,
+  limitation #44).** `db/claims.rs` now serves both from one
+  `REPEATABLE READ READ ONLY` transaction, so a fill landing between the reads
+  can no longer make an incomplete day look complete.
+- **Platform revenue lost sub-microsecond ordering and could overflow its fee
+  sum (A026).** `db_micros()` normalises with `round_subsecs(6)` and the fee
+  aggregate is cast `::bigint`.
+- **A reservation-journal failure let the global risk engine continue silently
+  (A029).** `global_risk/engine.rs` latches a degraded state and writes a
+  `journal_write_failed` audit.
+- **The A029 PostgreSQL suite could only be run once.** Its kill-switch test
+  engaged a durable operator stop and then released it, but `release()` clears
+  the flag and keeps the row, so the next run restored a switch the previous run
+  had created and failed its own clean-plane assertion (`restore()` returned 1
+  where the test expected 0). The harness now resets the durable kill-switch
+  plane before the two tests that require a clean plane and clears it again at
+  the end. Verified by running the suite twice in a row against the same
+  database: 5/0 and 5/0. The tests that need a persisted stop still engage one
+  themselves and prove it survives a restart.
+
+#### Added
+- **`copy_buy_prebroadcast_fencing` (A046, 8 tests).** A live positive control
+  really reaches the mock node, so the refusals mean something. A PAPER pipeline
+  snapshot cannot broadcast through a LIVE executor and a LIVE snapshot cannot
+  upgrade a PAPER deployment; an engaged kill switch refuses; withdrawing
+  `allow_live_trading` stops the broadcast and the resulting simulation is never
+  booked as live exposure; a runtime rotated or a signer binding revoked AFTER
+  the executor was constructed is refused at the last gate with a named veto; an
+  unreachable fence is a refusal, never a pass.
+- **`builder_revenue_fills` (A051, 8 tests).** Real mock-CLOB fills (signed POST
+  → status polling → durable fill journal) feed the builder-fee comparison.
+  Each confirmed fill is estimated once; re-polls, a redelivered match and a
+  restart replay add nothing; a duplicate or blank fill id fails closed instead
+  of inflating a total; an unobserved fee stays `MissingObservation`; an
+  out-of-bounds observation is a `Mismatch`; the liquidity role — not buy/sell —
+  selects the rate. **The module estimates and compares; it posts no ledger
+  entry**, so the proof is *attributed once / posted never*, and the last test
+  asserts the fill path emits no posted-revenue artifact and calls no
+  builder/payout endpoint.
+- **`persist_append_failure` (A125, 7 tests).** Real `JournalPump` on the real
+  event bus: a blocked journal parks the payload after three attempts with the
+  OS error, the money row is parked separately while the event journal stays
+  intact, the pump keeps writing later records, an 8 000 + 512 event flood
+  produces an explicit `gap`/`consumer_lagged` with no fabricated row, shutdown
+  writes or parks its last words, and with both files unwritable the pump stays
+  alive and recovers.
+- **`module_control_ambiguous_write` (A126, 4 tests).** Commit-phase failure is
+  injected with a `DEFERRABLE INITIALLY DEFERRED` constraint trigger, so the
+  write fails where a real commit would: `applied: null` / `uncertain`, zero
+  durable rows, and a retry that applies once the injection is gone. A
+  statement-phase rejection stays a definite `not_applied`; an uncertain write
+  never becomes a replayable idempotent outcome; an unreachable store before the
+  write is definite, not uncertain.
+- **`ha_startup_readiness` (A127, 7 tests).** Real router and `/ready`: proven
+  recovery answers 200, while an unreadable accounting journal, an unreadable
+  kill-switch journal, an unavailable HA store, an unexplained ledger gap, a
+  worker that never recovered and invalid/pending journal events each answer 503
+  naming the blocker — and return to 200 once it is fixed.
+- **`platform_revenue_api` (A124, 8 tests)** and **`platform_revenue_ledger_pg`
+  (A026, 6)**, **`risk_oracle_snapshot_pg` (A027, 4)**,
+  **`global_risk_reservation_renewal_pg` (A029, 5)**,
+  **`tenant_position_isolation` (A045, 4)** against local PostgreSQL 17.
+
+#### Verification
+- Workspace library suite **3467 passed / 0 failed / 0 ignored** and **all 228
+  integration targets** run: **1382 passed / 0 failed**, with **10 `NOT_RUN`
+  lines** in the five live-gated targets, which are recorded as refused, never
+  as passes. Combined: **4849 passing assertions, zero failures**.
+  `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets --
+  -D warnings` both exit 0; every packaging/contract gate exits 0 (package
+  CLEAN, 90 contiguous migrations, OpenAPI current at 213 paths, protocol drift
+  STATIC_OK).
+- Full coverage needed a disk-bounded runner (build one target, run it, delete
+  its binary, move on) because 228 debug binaries cannot fit this sandbox at
+  once. Redis 8 was installed and the PostgreSQL roles the suites document
+  (`sniper`, `sniper_app`, `sniper_system`, NOLOGIN `bot_app`/`bot_system`, a
+  dedicated empty migration database) were provisioned, so service-gated suites
+  ran instead of skipping. Live credentials were never set.
+
+#### Fixed (found only by running every target)
+- **The document-count contract was 13 documents stale.**
+  `batch6_transaction_readiness` pins `ls docs/*.md`; batches 19-22 took the
+  tree from 169 to 182 without bumping the pin, so the contract had been failing
+  unnoticed since 2026-11-09. Bumped deliberately, with the dated note the file's
+  convention requires.
+- **Two work items were glued into one row of `GAP-MISSING-FILES.md`.** Two
+  physical lines each held two rows joined by ` || `, so the inventory
+  generator counted 139 work items while the contract test counted 137 physical
+  rows and the appendix could never match. The source table was repaired rather
+  than either checker; both now agree on 139 and the inventory was regenerated.
+- **`strategy_lifecycle` could only be run once.** `BacktestWorker::run_once`
+  claims the deployment-wide queue, so queued rows from earlier runs were
+  claimed too (`processed` was 3 where the test asserted 1). The harness retires
+  pre-existing queued rows before creating its own run; verified 2/0 on two
+  consecutive runs against the same database.
+
+#### Documentation
+- `docs/KNOWN-LIMITATIONS.md` **#22** and **#44** moved to *EXECUTED locally* with
+  their residual scope stated: the core `Position` still has no tenant column,
+  and the lifecycle sink still cannot report a write failure.
+- `docs/EVIDENCE-INDEX.md` no longer claims that no run logs ship in this tree —
+  178 raw logs and 18 batch claim-gate notes do, and they are now indexed.
+- `evidence/claim-gate/money-path-batch22-2026-11-26.md` records every command,
+  count and open limit for this batch.
+
+### Money-path correctness: offsetting findings, version-guarded marks, control idempotency (2026-11-26)
+
+Part A batch 21 closes three ledger entries (A028, A035, A111). A real
+PostgreSQL 17.12 was installed for this batch, so the money-path PG harnesses
+**ran for real** instead of printing `NOT_RUN` — and immediately exposed a
+latent defect in migration 0085 that no amount of static checking had caught.
+
+#### Fixed
+- **Migration 0085 used a reserved SQL keyword as a column name.** `window` is
+  reserved in PostgreSQL, so `CREATE TABLE leader_stats (... window text ...)`
+  was a syntax error: the migration chain could not be applied to a real
+  database at all, and every PG-gated harness had been silently skipping over
+  it. The column is now `stat_window` (the API field stays `window`), and
+  `db/leader_stats.rs` uses the new identifier in its INSERT, ON CONFLICT,
+  SELECT and WHERE clauses. The full **0001–0090** chain now applies cleanly
+  (131 tables), and applies **twice** without error.
+- **A copy mark could undo a concurrent fill (A035).** `exit.rs` read a
+  position, spent an RPC round trip fetching a price, then `upsert_position`ed
+  the whole pre-RPC snapshot with the new mark attached — restoring the OLD
+  quantity, cost basis and status over whatever a mirrored fill, a partial
+  exit or the reconciler had committed in between.
+- **Reconciliation could auto-sell an unproven holding (A035).** `MirrorExit`
+  was gated on an ambiguous previous EXIT but not on an ambiguous ENTRY, so a
+  position whose entry was still live in the execution ledger
+  (`EntryFate::Unknown`) could be market-sold for tokens the chain may never
+  have delivered.
+
+#### Added
+- **`offsetting_mismatch` accounting finding (A028).** Scoping the quantity
+  comparison stopped one wallet hiding another, but a single scope could still
+  hide TWO wrong positions: +50 on one and −50 on another leave the scope total
+  unchanged, so `quantity_mismatch` stayed silent while both positions were
+  wrong. When a scope's total agrees, `reconcile.rs` now replays the
+  inventory-moving events per `position_id` — same kinds, same default side and
+  the same sell clamp as `PositionBook::apply`, in journal order — and reports
+  each offending position separately, naming its counterparts. A one-sided
+  error, or deltas that do not cancel, stay with the aggregate check so one
+  fact is never counted twice. Nothing is repaired (`action = reported`).
+  **Migration 0089** widens the `accounting_recon_findings.kind` CHECK from
+  eight kinds to nine; without it the INSERT would be rejected and the finding
+  would exist only in one replica's RAM.
+- **`Position.version` + `AppState::mark_position_versioned` (A035).** An
+  in-process optimistic-concurrency token that every state write advances
+  (`upsert_position`, `with_position`, `close_position`). The mark compares and
+  writes under ONE lock: a stale version writes nothing and returns the live
+  record, the sweeper rebases ONCE, `trailing_high_water` only ever rises, a
+  terminal position is never re-marked, and a non-finite/non-positive price is
+  refused without advancing the version. The token is process-local by design
+  (cross-replica money truth stays with the ledger), so it is not a persisted
+  column and legacy rows decode as `0`.
+- **Idempotency token + authoritative read-back for module controls (A111).**
+  `POST /api/tenant/{sniper,copy,polymarket}/controls` accepts an
+  `Idempotency-Key` header (or `idempotency_key` in the body). The first request
+  claims `(organization, module, token)` BEFORE writing, so two simultaneous
+  retries cannot both perform the action; the outcome is recorded AFTER the
+  write and its read-back, and a retry replays it verbatim
+  (`control_result.idempotency.replayed: true`) without writing again. A
+  different action under the same token is `409 idempotency_token_reused`; an
+  action still running is `409 idempotency_action_in_flight`; a failed action
+  releases its claim so the caller can retry. Every response now carries
+  `control_result.read_back` (authoritative state, version, error) and
+  `confirmed`, and a write that committed but was immediately superseded is
+  `409 module_control_state_changed` instead of a clean success.
+  **Migration 0090** adds `tenant_module_control_idempotency` with forced RLS,
+  a per-tenant/per-module token namespace and a CHECK that refuses a claim
+  pretending to be complete. `idempotency.durable: false` still tells the truth
+  when no database is attached.
+
+#### Verification (real commands, real output)
+- `accounting_reconcile_offsetting_pg` **3/3 PASSED** on PostgreSQL 17.12;
+  `psql` confirms 2 `offsetting_mismatch` rows (150 vs 100, 50 vs 100,
+  `action = reported`), 1 `quantity_mismatch` row, and the widened 9-kind CHECK.
+- `module_control_idempotency_pg` **6/6 PASSED** on PostgreSQL 17.12, including
+  "a replayed retry must not advance the control version" and the 0090 CHECK
+  refusals.
+- `accounting::reconcile` **21/21** (7 new offsetting tests),
+  `state::mark_version_tests` **7/7**, copy `reconcile` **9/9** (3 new),
+  `module_controls` **10/10** (6 new).
+- `scripts/check-rls-coverage.sh` **PASS** on local PostgreSQL 17 (99 tenant
+  tables FORCE RLS, migrations applied twice) — previously `NOT_RUN`.
+- `cargo fmt --all -- --check` clean; `cargo clippy --all-targets -D warnings`
+  exit 0; OpenAPI regenerated at contract **2.4.0 / 213 paths**.
+
+
+### Server data-plane surfaces: token detail, wallet tracker, discovery feed, crypto routing (2026-11-26)
+
+Part A batch 20 closes six ledger entries (A104, A105, A113, A114, A130, A131)
+and wires the eleven `TradeCommandPort` menu views on the real deployment
+port. Before it, the token-detail and wallet-tracker REST surfaces did not
+exist, the discovery feed had no dedicated contract/scoping/WS harness, the
+fiat checkout wrote a dangling record for `provider=crypto`, and every account
+menu inherited the generic `Unavailable` default.
+
+#### Added
+- **`trading_data_plane/token_detail.rs` (A113)** — `GET /api/tenant/tokens/:mint`
+  and `GET /api/tenant/tokens/:mint/candles`. The market block serves an exact
+  **integer `price_micros`** with provenance only for a fresh real bucket; a
+  stale, gap-only, zero-trade or absent bucket is `unavailable` with a reason,
+  never a fabricated price. Candles page oldest→newest with an exclusive
+  `before` cursor. `holders` and `risk` report `unavailable` by design — there
+  is no persisted observation source (those are entry-time measurements), so
+  the surface refuses rather than claiming "clear". 9 unit tests;
+  `tests/token_detail_pg.rs` (4) env-gated.
+- **`trading_data_plane/wallet_tracker.rs` (A114)** — CRUD + activity over
+  migration 0084: list/track/get/update/stop-tracking/activity. Create is
+  always `Manual` and provenance survives edits; the replay cursor only moves
+  forward and survives a disable; delete is `set_enabled(false)` and retains
+  the row. 5 unit tests; `tests/wallet_tracker_pg.rs` (5) env-gated with a
+  non-bypass RLS probe role.
+- **`tests/discovery_api.rs` (A130)** — the discovery feed contract, tenant
+  scoping and event-websocket smoke in one harness: 5 hermetic tests (anonymous
+  refusal, plane-first 503, closed-tenant/foreign-confirm refusal, a real
+  loopback WS upgrade with the RFC 6455 accept token + hello + published
+  copy-event frame, and the copy frame contract) plus 3 PG-gated feed tests.
+- **Crypto routing in the fiat checkout (A104)** — `provider=crypto` at
+  `/api/saas/checkout` is now refused with `409 use_crypto_checkout` **before
+  any durable write**, naming `/api/saas/crypto/checkout`, the frozen-quote
+  fields it requires, and the settlement-state vocabulary (including the
+  terminal non-credit states `underpaid`/`expired`). A legacy dangling crypto
+  record replayed through the fiat path is routed the same way. No rate is
+  invented and no fiat record is created. 3 unit tests; `CryptoRoutingRefusal`
+  schema.
+- **Linked crypto settlement on invoices (A105)** — `/api/saas/invoices` and
+  `/api/saas/invoices/{id}` attach the newest linked `crypto_settlement`
+  (tenant-scoped), surfacing `underpaid`/`expired` and the rest of the crypto
+  vocabulary with integer raw units serialized as strings. A deployment
+  without the crypto table installed gets `null`, not an error; any other
+  storage failure is an honest 503, never a silent "no settlement". 3 unit
+  tests; `CryptoSettlementSummary` schema on `InvoiceView`.
+- **Eleven `DeploymentTradePort` view overrides** — `wallets` (the configured
+  wallet's public address + an RPC balance that is `None`, never `0`, when the
+  node does not answer), `positions` (real open positions, explicit
+  pagination), `open_orders` (the OMS's resting orders, honest `Unavailable`
+  when no OMS is attached), `copy_settings` and `snipe_settings` (live config,
+  integer lamports). The capabilities this single-wallet, observe-only port
+  genuinely lacks — `switch_wallet`, `create_wallet`, `cancel_order`,
+  `apply_copy_action`, `apply_snipe_action`, `referral_summary` — refuse with a
+  **specific** typed reason naming the real boundary (custody registry /
+  durable control plane / billing), not the generic default. 5 unit tests.
+
+#### Verified
+- `sniper-suite` lib **1093/0** (was 1068; +25), clippy `--all-targets -D
+  warnings` clean, `cargo fmt --check` clean.
+- Unchanged-crate baselines hold: module-telegram **418/0**, bot-core lib
+  **882/0**, module-copy lib **141/0**, module-sniper lib **255/0**, solana-kit
+  lib **554/0**.
+- OpenAPI artifact regenerated and `--check` current: **213 paths** (+5 path
+  items / +8 operations / +16 schemas vs batch 19), router conformance **3/3**,
+  protocol drift **STATIC_OK**.
+
+#### Not proven
+- `tests/wallet_tracker_pg.rs` (5), `tests/token_detail_pg.rs` (4) and the 3
+  PG-gated `discovery_api.rs` feed tests printed **NOT_RUN** (`POSTGRES_URL`
+  unset). Database-layer RLS isolation and the persisted feed reads are **not**
+  proven here; `REQUIRE_POSTGRES=1` / `REQUIRE_RLS=1` turn the absent
+  prerequisites into hard failures.
+- `holders`/`risk` have no persisted observation source attached; the detail
+  card refuses them honestly. Wiring a live provider is a separate, verified
+  data path, not approximated here.
+- No migration was added; the next number remains **0089**.
+
+See `evidence/claim-gate/server-data-plane-batch20-2026-11-26.md`.
+
+### Telegram account menus: wallets, positions, orders, copy, snipe, referral (2026-11-26)
+
+Part A batch 19 closes ten ledger entries (A075, A080–A085, A092, A093, A128).
+Before it, the bot had only a settings menu and a token panel: no wallet
+switching, no paginated positions, no order/copy/snipe/referral surface, and a
+bare mint pasted into chat produced "Unknown command".
+
+#### Added
+- **`port_views.rs`** — the read-only shapes the menus exchange with the port.
+  `WalletSummary` has **no field capable of carrying key material**; balances
+  and caps are integer **lamports**, referral money is integer **cents**, and
+  quantities/prices/PnL arrive pre-formatted from the backend. `None` renders
+  as "unknown"/"unset", never as `0`.
+- **Eleven defaulted `TradeCommandPort` view methods** — `wallets`,
+  `switch_wallet`, `create_wallet`, `positions`, `open_orders`, `cancel_order`,
+  `copy_settings`, `apply_copy_action`, `snipe_settings`, `apply_snipe_action`,
+  `referral_summary`. Every default returns `PortError::Unavailable`, so an
+  unwired deployment refuses instead of rendering an empty list as fact. The
+  five existing methods and the defaulted `place` are unchanged.
+- **`wallets.rs` (A080)** — list / switch / create through custody, integer SOL
+  labels, and a mandatory "private keys are never shown" notice.
+- **`positions_view.rs` (A081)** — explicit pagination (page, page size, total,
+  next/prev only when they exist); a row tap opens the token card so the
+  existing sell presets apply. No PnL arithmetic in the menu.
+- **`orders_menu.rs` (A082)** — limit/DCA tabs, an order detail card, and a
+  **confirmed** cancel. Order creation is deliberately not a button.
+- **`copy_menu.rs` (A083)** — mirror-sizing presets (1000/2500/5000/10000 bps),
+  unfollow, pause/resume, integer caps. New-leader follows stay a console flow.
+- **`snipe_menu.rs` (A084)** — on/off with **both caps restated in the ON
+  prompt**, filter toggles by remembered index, integer caps.
+- **`referral_menu.rs` (A085)** — read-only code/link/earnings/pending/status.
+  `usd_label` renders integer cents exactly, preserves a clawback's sign, and
+  handles `i64::MIN` without overflow. There is no payout button.
+- **`menu_state.rs`** — bounded (2048), TTL-checked, per-`(chat,user)` memory of
+  what a menu showed, plus a **single-use staged action**. `take_pending` is
+  destructive, so a replayed confirm cannot apply a change twice.
+- **Free text → panel (A075)** — `commands::is_free_text_paste` plus a
+  dispatcher branch. A bare mint or an accepted token link opens the card;
+  every `/command`, the consent flow and ordinary chat keep their exact
+  meaning.
+- **75 new `UxAction` variants** (90 codes total), all two characters and inside
+  the 52-char payload / 64-byte cap, all covered by the round-trip test.
+- **`TelegramBot::with_menu_context`** — attaches the port and the
+  chat→organization resolution. Without it the main menu shows no account
+  buttons and every account tap is refused.
+- **Harnesses** — `tests/settings_wallets_flow.rs` (A092, 9 tests),
+  `tests/menus_flow.rs` (A093, 17 tests), `tests/free_text_paste_flow.rs`
+  (11 tests), and `crates/server/tests/telegram_panel_port.rs` (A128, 5
+  env-gated PG/RLS tests).
+- **118 new locale keys per language** (en = bn = 196).
+
+#### Changed
+- `ux.rs` menu helpers now take a `TapContext` / `MenuRender<'a>` struct instead
+  of eight-to-ten positional arguments. This satisfies clippy's
+  `too_many_arguments` **without** an `#[allow]`, and makes it impossible to
+  pair one operator's chat id with another's locale.
+- `FakeTradePort` gained `FakeViews` and `set_views`/`clear_views`/
+  `views_snapshot`. Its default is "available but empty", which is deliberately
+  different from `Unavailable`.
+
+#### Verified
+- `cargo test -p module-telegram` — **418 passed / 0 failed / 0 ignored** across
+  15 targets (was 291 across 12).
+- `cargo test -p sniper-suite --lib` — **1068 passed / 0 failed** (unchanged).
+- `cargo clippy -p module-telegram --all-targets -D warnings` — clean.
+- `cargo clippy -p sniper-suite --all-targets -D warnings` — clean.
+- Every menu test asserts `port.call_count() == 0`: **no menu tap places an
+  order.**
+
+#### Not proven
+- `crates/server/tests/telegram_panel_port.rs` printed **NOT_RUN** for all five
+  tests (`POSTGRES_URL` unset). Tenant isolation under RLS is **not** proven
+  here. Repo-wide PG count is now **20 NOT_RUN**.
+- `DeploymentTradePort` still inherits the eleven `Unavailable` defaults, so on
+  a real deployment every account menu refuses honestly until the server-side
+  reads are wired (A113/A114, batch 20).
+- No migration was added; the next number remains **0089**.
+
+See `docs/TELEGRAM-MENUS.md` and
+`evidence/claim-gate/telegram-menus-batch19-2026-11-26.md`.
+
+### Telegram token panel: paste intake, position/gate card, buy-sell presets (2026-11-26)
+
+Part A batch 18 closes six ledger entries (A086–A091). Before it, `/panel`
+accepted only a bare mint, had no URL detection, no position or gate block, and
+no preset buttons at all.
+
+#### Added
+- **`panel/paste_ca.rs`** — a pasted mint **or** a token-page URL now resolves to
+  a canonical mint: pump.fun `/coin/<mint>` and `/<mint>`, solscan.io
+  `/token/<mint>`. Nine typed refusals cover everything else, each with its own
+  localized message.
+- **`panel/keyboards.rs`** — buy **0.1 / 0.5 / 1 / X SOL** and sell
+  **25 / 50 / 100 / X %** presets, plus a back button. Amounts are stored as
+  integer **lamports** and **basis points**; labels are derived by integer
+  division, so no floating-point money exists in the panel.
+- **`panel/token_card.rs`** — the card gained an optional **position summary**
+  and **pre-trade gate summary** (`PanelPosition`, `PanelGates`, `CardSections`).
+  Absent observations render `Position: unknown` / `Gates: unknown`, never
+  "flat" or "clear"; an empty gate list has verdict `Unknown`.
+- **`panel/context.rs`** — bounded (4096), TTL-checked, per-`(chat, user)` memory
+  of the mint on screen, because Telegram's 64-byte `callback_data` cap cannot
+  carry a mint. At capacity the newcomer is refused, never another operator's
+  entry evicted.
+- **`panel/mod.rs`** — `compose_panel(&PanelRequest)` orchestration and
+  `resolve_preset`, the single place that decides when presets are offered.
+- **`PanelDataSource::position()` / `gates()`** with default `Ok(None)` so an
+  existing source keeps compiling and reports "unknown" until the server
+  supplies those views.
+- **Harnesses** `tests/panel_paste_ca_flow.rs` (5) and
+  `tests/panel_keyboard_flow.rs` (5), both driving the real `TelegramBot::run`
+  loop. The keyboard harness taps the exact payload the bot sent on the wire.
+- 29 new i18n keys in **both** `en` and `bn` (78 each, parity enforced).
+
+#### Security
+- **A DexScreener chart URL is detected and REFUSED** (`pair_address_not_mint`).
+  Its path segment is the pair/pool address, not the token mint; accepting it
+  would aim a card and a pre-filled buy at the wrong account. A solscan
+  `/account/` page is refused as ambiguous for the same reason.
+- **Host matching is exact.** `pump.fun.attacker.tld`, `notpump.fun` and
+  `evil.tld/?ref=pump.fun/...` are refused; userinfo (`pump.fun@evil.tld`) is
+  rejected outright; only `http`/`https` schemes are accepted.
+- **Presets cannot execute.** A tap resolves to console command TEXT and the
+  reply states that nothing ran and consent plus `/confirm` are still required.
+  Both harnesses assert `port.call_count() == 0` after every tap, including a
+  forged-signature tap and a tap from another operator or chat.
+
+#### Verified
+- `module-telegram`: **291 passed / 0 failed / 0 ignored** across 12 targets
+  (lib 207). `sniper-suite` lib regression **1068 / 0**.
+- `cargo clippy -p module-telegram --all-targets -D warnings` and
+  `-p sniper-suite`: clean. `cargo fmt --check`: clean.
+- OpenAPI `--check` 0, migration graph 88, env-guard audit 0 new gaps,
+  `verify-package-clean` **CLEAN** (2230 files).
+- Details: `docs/TELEGRAM-PANEL.md`.
+
+### Confirmed crypto settlement now credits its invoice — and a cheap quote can't (2026-11-26)
+
+Batch 9 stopped at `Confirmed` on purpose ("the invoice / entitlement credit is a
+downstream step"). That step now exists, and wiring it exposed a hole worth
+closing first.
+
+#### Fixed
+- **The checkout link was a claim treated as an authority.**
+  `POST /api/saas/crypto/checkout` took a caller-supplied `invoice_id` **and** a
+  caller-supplied `amount_cents` with nothing tying them together: quote 1 cent,
+  link a 1000-dollar invoice, pay the cent, reach `Confirmed`, and the large
+  invoice would be marked paid. `check_checkout_link` now refuses such a checkout
+  with `409 invoice_link_refused` before any row is written, and the credit
+  decision independently re-derives the expected transfer from the linked
+  invoice's own cents at the frozen rate, so a row forced past the first guard
+  still cannot credit.
+
+#### Added
+- `crates/core/src/billing/crypto_credit.rs` — pure `decide_credit` /
+  `apply_credit` with a closed 12-label refusal vocabulary. Only `Confirmed`
+  credits; `detected` is not money; underpaid/overpaid/expired/canceled never
+  credit; no link, cross-tenant, non-crypto provider, partial payment,
+  unpriced/unproven quote, unverifiable quote and proof-less rows are refused.
+  `paid_at` is the settlement's `confirmed_at`, never "now". Re-crediting is an
+  idempotent `already_paid`, and every safety check runs BEFORE that shortcut.
+- `crates/server/src/saas/crypto_credit.rs` — tenant-scoped I/O on the **caller's**
+  transaction. A confirmed settlement and its credit commit together; a refusal
+  is reported and leaves the fiat row untouched; a database error rolls the whole
+  observation back. The credit UPDATE is a compare-and-set
+  (`status <> 'paid' AND amount_paid_cents=0`), so concurrent observations cannot
+  both credit.
+- The observe response gains a `credit` object (`credited` / `already_paid` /
+  `refused` / `not_attempted` + machine-readable reason).
+- 19 pure tests, 7 server tests, and 4 gated PostgreSQL cases
+  (`crates/server/tests/crypto_credit_pg.rs`).
+- `docs/CRYPTO-CREDIT-WIRING.md`.
+
+#### Not established
+No PostgreSQL run here (all 4 PG cases NOT_RUN); **currency parity is not
+verified** because `crypto_invoices` stores no quote currency; no chain reader is
+added; entitlements, subscription activation, dunning, revenue recognition,
+refunds and `payment_transactions` are untouched — a paid invoice is not an
+activated entitlement, and no accounting entry reconciles it to the chain
+transfer.
+
+### Landing router reached the executor — and a 429 no longer means "dead" (2026-11-26)
+
+Batch 8 shipped `crates/solana-kit/src/landing/` (tip policy, standard
+`sendTransaction` route, six newer provider labels behind `layout_verified`,
+parallel first-acceptance, circuit breakers, `LandingService`) but **nothing
+called it**: `LandingConfig` documented "use the landing router instead of the
+executor's built-in broadcast modes" while no code consulted it.
+
+#### Fixed
+- **`classify_send_error` contradicted the typed path on a gateway rate limit.**
+  Its private word table treated `429` / `rate limit` / `too many requests` as
+  `Definite` and let that beat every transport marker, while
+  `SendError::from_rpc` deliberately maps `RpcErrorClass::RateLimited` to
+  `Ambiguous` ("a gateway can rate-limit after forwarding the transaction").
+  A 429 arriving after a forward therefore recorded a possibly-landed trade as
+  failed, and a retry on top of it could double-spend. Because `Definite` won
+  outright, a transport error merely containing `invalid` (e.g. `invalid peer
+  certificate`) was also called definite. The landing routes report failures as
+  text, so wiring them without this fix would have imported the unsafe verdict.
+  `classify_send_error` now delegates to `provider::classify_message` — the typed
+  path's source of truth — and maps it exactly as `from_rpc` does, keeping
+  unknown text `Ambiguous`. A red test
+  (`a_gateway_rate_limit_is_ambiguous_on_every_path`) demonstrated the
+  disagreement before the change.
+- `classify_send_error_matrix` asserted the unsafe expectation for two rate-limit
+  messages; those entries moved to the ambiguous list with the reason inline.
+  This corrects a wrong expectation rather than relaxing a test — the sibling
+  typed test in the same file already required `Ambiguous`.
+
+#### Added
+- `BroadcastMode::Landing`, selected by `exec_policy_from_config` when
+  `landing.enabled` is on (it supersedes `use_jito` / `jito_race`).
+- `Executor::with_landing`, `Executor::landing_route_count`, and
+  `attach_landing(executor, &cfg)` — a no-op when landing is disabled.
+- Landing attached at all four trading-module executor constructions: copy
+  entries, copy exit sweeper, sniper entries and the sniper exit sweeper.
+- `broadcast_landing` in both dispatch sites (`run` and `run_prebuilt`). It sends
+  the bytes exactly as built, returns OUR signature, and records the accepting
+  route plus its provider receipt in the durable ledger reason and an `info!`
+  log. Acceptance still only reaches `Pending`; the chain confirms.
+- Fail-closed refusals: `LANDING_NOT_CONFIGURED` and `LANDING_UNSIGNED` are
+  definite; `LANDING_SIGNATURE_MISMATCH` is **ambiguous** (a route echoing a
+  different signature does not prove ours was not forwarded). Unlike `Race`,
+  landing **never** falls back to plain RPC.
+- Eight hermetic tests using a scripted `LandingProvider` and offline signing.
+- `docs/LANDING-EXECUTOR-WIRING.md`.
+
+#### Not established
+No live landing proof (no provider account, no funded wallet, no mainnet send);
+the six newer vendor layouts remain unverified and still refuse by default; no
+tip instruction is inserted by the landing arm; ShredStream stays gated.
+
 ### Polymarket copy-follow: the engine now has a live caller (2026-10-31)
 
 `crates/module-polymarket/src/copy.rs` shipped a full copy-follow decision

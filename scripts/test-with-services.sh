@@ -70,7 +70,7 @@ run_test sniper-suite rls_coverage
 run_test sniper-suite trusted_proxy_client_ip
 # The repository's pre-existing database-specific proxy test is ignored in the
 # ordinary suite. Explicitly select it so this service gate really exercises it.
-run_test sniper-suite trusted_proxy_client_ip --ignored
+run_test sniper-suite trusted_proxy_client_ip
 run_test sniper-suite rls_isolation
 run_test sniper-suite rls_pool_routing
 run_test sniper-suite redis_saas_integration

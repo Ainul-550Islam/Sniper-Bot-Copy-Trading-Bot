@@ -2,7 +2,7 @@
   "validation_id": "staking_devnet_e2e",
   "provider": "staking_validator",
   "environment": "live",
-  "timestamp": "2026-10-08T02:11:55Z",
+  "timestamp": "2026-11-27T10:44:10Z",
   "status": "NOT_RUN",
   "command": "cd programs/staking-suite && STAKING_E2E=1 cargo test --test validator_e2e -- --test-threads=1",
   "attestation_ref": "",

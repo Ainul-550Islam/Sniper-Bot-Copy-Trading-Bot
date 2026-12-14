@@ -498,6 +498,8 @@ async fn copy_sink_writes_only_the_bound_tenants_rows_and_is_idempotent() {
     let sink_b = RepoCopySink::new(
         TenantCopyEventRepo::new(Arc::clone(&db)),
         TenantPositionWrite::new(Arc::clone(&db)),
+        bot_core::trading_repository::positions::TenantTradeRepo::new(Arc::clone(&db)),
+        bot_core::trading_repository::copy::TenantCopyPolicyStore::new(Arc::clone(&db)),
         write_b,
     );
     let foreign_ctx =

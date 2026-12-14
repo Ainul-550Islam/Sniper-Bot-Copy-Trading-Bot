@@ -372,17 +372,40 @@ impl std::fmt::Display for FailureClass {
 /// fields can never collide with ids persisted by an older build.
 pub const INTENT_ID_VERSION: &str = "v1";
 
-/// Deterministic intent id: `int_` + 32 hex chars of
-/// `sha256("v1|" + parts.join("|"))`. Same parts → same id, on every replica,
-/// across restarts. Callers pass the LOGICAL identity of the transaction
-/// (wallet, label/execution id, instruction digest…), never anything that
-/// changes between retries (blockhash, timestamps, attempt counters).
+/// Version tag for parts that CONTAIN the separator. `v1` joined parts with
+/// `|`, so `["a|b", "c"]` and `["a", "b|c"]` hashed identically: two different
+/// logical transactions shared one intent id, and the duplicate guard then
+/// treated the second as a replay of the first. Such parts are length-prefixed
+/// under `v2` instead.
+///
+/// Parts without a `|` keep the exact `v1` encoding, so every id already
+/// persisted by an older build stays valid across an upgrade — re-deriving a
+/// new id for an in-flight intent would defeat the restart duplicate guard
+/// and could broadcast the same trade twice.
+pub const INTENT_ID_AMBIGUOUS_VERSION: &str = "v2";
+
+/// Deterministic intent id: `int_` + 32 hex chars of the canonical encoding.
+/// Same parts → same id, on every replica, across restarts. Callers pass the
+/// LOGICAL identity of the transaction (wallet, label/execution id,
+/// instruction digest…), never anything that changes between retries
+/// (blockhash, timestamps, attempt counters).
 pub fn intent_id<S: AsRef<str>>(parts: &[S]) -> String {
+    let refs: Vec<&str> = parts.iter().map(|p| p.as_ref()).collect();
     let mut canonical = String::with_capacity(64);
-    canonical.push_str(INTENT_ID_VERSION);
-    for p in parts {
-        canonical.push('|');
-        canonical.push_str(p.as_ref());
+    if refs.iter().any(|p| p.contains('|')) {
+        canonical.push_str(INTENT_ID_AMBIGUOUS_VERSION);
+        for p in refs {
+            canonical.push('|');
+            canonical.push_str(&p.len().to_string());
+            canonical.push(':');
+            canonical.push_str(p);
+        }
+    } else {
+        canonical.push_str(INTENT_ID_VERSION);
+        for p in refs {
+            canonical.push('|');
+            canonical.push_str(p);
+        }
     }
     let digest = sha256_hex(&canonical);
     format!("int_{}", &digest[..32])
@@ -483,14 +506,36 @@ impl ExecutionRecord {
         )
     }
 
-    /// A previous attempt that provably never landed may be re-armed.
-    pub fn can_rearm(&self) -> bool {
+    /// The chain proved this attempt did **not** land: a definite failure, an
+    /// expiry, or a reconciliation that recorded a failure class.
+    ///
+    /// `Reconciled` is a VERDICT, not an outcome — its content is the failure
+    /// class. Treating every `Reconciled` row as a landed entry is how a
+    /// phantom position survives: the sweeper marks it to market and tries to
+    /// sell tokens that were never received, and recovery reconstructs a
+    /// holding from an entry the chain says failed. This is the one place that
+    /// decides the question, so every consumer agrees.
+    pub fn provably_not_landed(&self) -> bool {
         match self.state {
             ExecutionState::Failed | ExecutionState::Expired => true,
-            // Reconciled against the chain as NOT landed (failure recorded).
             ExecutionState::Reconciled => self.failure.is_some(),
             _ => false,
         }
+    }
+
+    /// The attempt is known to have landed: confirmed, or reconciled WITHOUT a
+    /// failure class. Anything else is either ambiguous or provably absent.
+    pub fn landed(&self) -> bool {
+        match self.state {
+            ExecutionState::Confirmed => true,
+            ExecutionState::Reconciled => self.failure.is_none(),
+            _ => false,
+        }
+    }
+
+    /// A previous attempt that provably never landed may be re-armed.
+    pub fn can_rearm(&self) -> bool {
+        self.provably_not_landed()
     }
 }
 
@@ -540,7 +585,24 @@ impl BeginOutcome {
 /// and for every other state as well — keep them fast (one DB round trip).
 #[async_trait]
 pub trait ExecutionSink: Send + Sync {
+    /// Best-effort notification (the original contract, kept for library
+    /// users and test doubles).
     async fn on_transition(&self, record: &ExecutionRecord, transition: &ExecutionTransition);
+
+    /// Fail-checked notification. A sink that persists the lifecycle MUST
+    /// return `Err` when the row/event could not be written: the transition
+    /// itself already happened (bytes may already have left the process), so
+    /// the ledger cannot undo it — but it can and must report that this
+    /// intent's durable trail is incomplete instead of swallowing the error.
+    /// The default delegates to the best-effort method.
+    async fn on_transition_checked(
+        &self,
+        record: &ExecutionRecord,
+        transition: &ExecutionTransition,
+    ) -> crate::error::BotResult<()> {
+        self.on_transition(record, transition).await;
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -558,6 +620,11 @@ pub struct ExecutionLedger {
     fifo: RwLock<VecDeque<String>>,
     sinks: RwLock<Vec<Arc<dyn ExecutionSink>>>,
     cap: usize,
+    /// Intents whose latest transition at least one sink could NOT durably
+    /// record (`intent_id` → last error). Cleared by a later clean
+    /// notification. This is the operator-visible answer to "which execution
+    /// rows are missing from the database?".
+    unpersisted: RwLock<HashMap<String, String>>,
 }
 
 static GLOBAL_LEDGER: OnceLock<Arc<ExecutionLedger>> = OnceLock::new();
@@ -577,6 +644,7 @@ impl ExecutionLedger {
             by_signature: RwLock::new(HashMap::new()),
             fifo: RwLock::new(VecDeque::new()),
             sinks: RwLock::new(Vec::new()),
+            unpersisted: RwLock::new(HashMap::new()),
             cap: cap.max(64),
         })
     }
@@ -884,10 +952,62 @@ impl ExecutionLedger {
 
     async fn notify(&self, record: &ExecutionRecord, transition: &ExecutionTransition) {
         let sinks = self.sinks.read().await.clone();
+        let mut failure: Option<String> = None;
         for sink in sinks {
-            sink.on_transition(record, transition).await;
+            if let Err(e) = sink.on_transition_checked(record, transition).await {
+                metrics::global()
+                    .counter(
+                        "bot_execution_sink_failures_total",
+                        "Execution transitions a sink could not durably record.",
+                        &[("state", transition.to.as_str())],
+                    )
+                    .inc();
+                warn!(
+                    intent = %record.intent_id,
+                    state = %transition.to.as_str(),
+                    error = %e,
+                    "execution sink could not persist the transition — the durable trail is incomplete"
+                );
+                failure = Some(match failure {
+                    Some(prev) => format!("{prev}; {e}"),
+                    None => e.to_string(),
+                });
+            }
+        }
+        {
+            let mut unpersisted = self.unpersisted.write().await;
+            match failure {
+                Some(e) => {
+                    unpersisted.insert(record.intent_id.clone(), e);
+                }
+                None => {
+                    unpersisted.remove(&record.intent_id);
+                }
+            }
+            metrics::global()
+                .gauge(
+                    "bot_execution_unpersisted_intents",
+                    "Intents whose latest execution transition is not durably recorded.",
+                    &[],
+                )
+                .set(i64::try_from(unpersisted.len()).unwrap_or(i64::MAX));
         }
         self.update_active_gauge().await;
+    }
+
+    /// Intents whose latest transition a sink could not durably record, with
+    /// the last error. Deterministic order (by intent id).
+    pub async fn unpersisted_transitions(&self) -> Vec<(String, String)> {
+        let map = self.unpersisted.read().await;
+        let mut out: Vec<(String, String)> =
+            map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        out.sort();
+        out
+    }
+
+    /// How many intents currently have an incomplete durable trail.
+    pub async fn unpersisted_count(&self) -> usize {
+        self.unpersisted.read().await.len()
     }
 
     async fn update_active_gauge(&self) {
@@ -1448,6 +1568,43 @@ mod tests {
         ));
     }
 
+    /// ONE definition of "did this attempt land?", used by the sniper sweeper,
+    /// copy recovery, copy reconciliation and re-arming alike. `Reconciled` is a
+    /// verdict whose content is the failure class, so it appears on BOTH sides
+    /// of the question depending on that class — never as a blanket "held".
+    #[test]
+    fn the_reconciled_verdict_is_decided_by_its_failure_class() {
+        let classes = [
+            None,
+            Some(FailureClass::LandedFailed),
+            Some(FailureClass::Rejected),
+            Some(FailureClass::BlockhashExpired),
+            Some(FailureClass::TransportAmbiguous),
+        ];
+        for state in ExecutionState::ALL {
+            for failure in classes {
+                let mut rec = ExecutionRecord::new(intent("verdict"));
+                rec.state = state;
+                rec.failure = failure;
+                let not_landed = matches!(state, ExecutionState::Failed | ExecutionState::Expired)
+                    || (state == ExecutionState::Reconciled && failure.is_some());
+                let landed = state == ExecutionState::Confirmed
+                    || (state == ExecutionState::Reconciled && failure.is_none());
+                assert_eq!(
+                    rec.provably_not_landed(),
+                    not_landed,
+                    "{state:?}/{failure:?}"
+                );
+                assert_eq!(rec.landed(), landed, "{state:?}/{failure:?}");
+                assert_eq!(rec.can_rearm(), not_landed, "{state:?}/{failure:?}");
+                assert!(
+                    !(rec.landed() && rec.provably_not_landed()),
+                    "an attempt cannot both have landed and be proven absent: {state:?}/{failure:?}"
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn ambiguous_failures_park_in_pending_without_terminating() {
         let ledger = ExecutionLedger::new(64);
@@ -1554,5 +1711,137 @@ mod tests {
     #[test]
     fn global_ledger_is_a_singleton() {
         assert!(Arc::ptr_eq(&ledger(), &ledger()));
+    }
+}
+
+/// The intent id is the duplicate guard's identity. Two different logical
+/// transactions must never share one, and an id already persisted by an older
+/// build must stay valid across an upgrade.
+#[cfg(test)]
+mod intent_identity_tests {
+    use super::*;
+
+    #[test]
+    fn a_separator_inside_a_part_cannot_forge_another_identity() {
+        // v1 joined with '|', so these two collided.
+        assert_ne!(
+            intent_id(&["a|b", "c"]),
+            intent_id(&["a", "b|c"]),
+            "different part boundaries must produce different intent ids"
+        );
+        assert_ne!(intent_id(&["a|b"]), intent_id(&["a", "b"]));
+        assert_ne!(intent_id(&["x", ""]), intent_id(&["x|"]));
+    }
+
+    #[test]
+    fn unambiguous_ids_keep_the_v1_encoding() {
+        // Byte-identical to the pre-fix implementation: an in-flight intent
+        // journaled by an older build must resolve to the SAME id, or the
+        // restart duplicate guard would let the trade broadcast twice.
+        let parts = ["wallet-pubkey", "sniper-entry", "instruction-digest"];
+        let mut canonical = String::from(INTENT_ID_VERSION);
+        for p in parts {
+            canonical.push('|');
+            canonical.push_str(p);
+        }
+        let expected = format!("int_{}", &sha256_hex(&canonical)[..32]);
+        assert_eq!(intent_id(&parts), expected);
+    }
+
+    #[test]
+    fn ids_stay_deterministic_and_well_formed() {
+        for parts in [
+            vec!["a", "b"],
+            vec!["a|b", "c"],
+            vec![""],
+            Vec::<&str>::new(),
+        ] {
+            let id = intent_id(&parts);
+            assert_eq!(id, intent_id(&parts));
+            assert!(id.starts_with("int_"));
+            assert_eq!(id.len(), 4 + 32);
+        }
+    }
+}
+
+/// A sink that cannot persist a transition must be able to SAY so, and the
+/// ledger must keep that fact visible instead of swallowing it.
+#[cfg(test)]
+mod sink_durability_tests {
+    use super::*;
+
+    struct FailingSink {
+        fail: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl ExecutionSink for FailingSink {
+        async fn on_transition(&self, _r: &ExecutionRecord, _t: &ExecutionTransition) {}
+
+        async fn on_transition_checked(
+            &self,
+            _r: &ExecutionRecord,
+            _t: &ExecutionTransition,
+        ) -> crate::error::BotResult<()> {
+            if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+                Err(crate::error::BotError::db("scripted sink failure"))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    /// A sink that only implements the legacy method keeps its best-effort
+    /// semantics: the default checked wrapper reports success.
+    struct LegacySink;
+
+    #[async_trait::async_trait]
+    impl ExecutionSink for LegacySink {
+        async fn on_transition(&self, _r: &ExecutionRecord, _t: &ExecutionTransition) {}
+    }
+
+    async fn ledger_with(sink: Arc<dyn ExecutionSink>) -> Arc<ExecutionLedger> {
+        let ledger = ExecutionLedger::new(DEFAULT_LEDGER_CAP);
+        ledger.attach_sink(sink).await;
+        ledger
+    }
+
+    fn intent(id: &str) -> ExecutionIntent {
+        ExecutionIntent {
+            intent_id: id.into(),
+            module: "sniper".into(),
+            label: "durability-test".into(),
+            wallet: "wallet".into(),
+            symbol: "MINT".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_sink_write_is_reported_not_swallowed() {
+        let sink = Arc::new(FailingSink {
+            fail: std::sync::atomic::AtomicBool::new(true),
+        });
+        let ledger = ledger_with(sink.clone()).await;
+        ledger.begin(intent("int_sink_fail")).await.expect("begin");
+        assert_eq!(ledger.unpersisted_count().await, 1);
+        let listed = ledger.unpersisted_transitions().await;
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].0, "int_sink_fail");
+        assert!(listed[0].1.contains("scripted sink failure"));
+
+        // A later clean notification clears the flag: the trail caught up.
+        sink.fail.store(false, std::sync::atomic::Ordering::SeqCst);
+        ledger
+            .transition("int_sink_fail", ExecutionState::Validated, None)
+            .await
+            .expect("validate");
+        assert_eq!(ledger.unpersisted_count().await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_legacy_sink_keeps_its_best_effort_semantics() {
+        let ledger = ledger_with(Arc::new(LegacySink)).await;
+        ledger.begin(intent("int_legacy")).await.expect("begin");
+        assert_eq!(ledger.unpersisted_count().await, 0);
     }
 }

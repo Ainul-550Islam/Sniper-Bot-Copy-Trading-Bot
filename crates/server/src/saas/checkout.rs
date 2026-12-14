@@ -11,12 +11,56 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
 use bot_core::authorization::AccessRequest;
+use bot_core::billing::crypto::CryptoInvoiceStatus;
 use bot_core::billing::plan::PlanCode;
 use bot_core::billing::provider::BillingProviderKind;
 use bot_core::membership::Permission;
 
 use crate::api::ApiState;
 use crate::saas::middleware::{authorize_request, deny_response};
+
+/// The on-chain settlement domain's own endpoint. Crypto is NOT a fiat
+/// gateway: it requires an explicit frozen quote (`amount_cents` +
+/// `rate_micros` with provenance) that the fiat, plan-code-only checkout
+/// body deliberately does not carry. Inventing a rate here would be a
+/// fabricated money path, so the fiat surface ROUTES the caller to the
+/// crypto endpoint instead of writing a dangling fiat record.
+const CRYPTO_CHECKOUT_ENDPOINT: &str = "/api/saas/crypto/checkout";
+
+/// Typed routing refusal for `provider: "crypto"` at the fiat endpoint.
+///
+/// Returned BEFORE any durable write, so a misrouted crypto request never
+/// leaves a pending fiat `checkout_sessions` row that can never settle. The
+/// body names the correct endpoint, the quote fields it requires, and the
+/// full settlement-state vocabulary (including `underpaid` and `expired`,
+/// which are terminal non-credit states the caller must be able to expect).
+fn crypto_routing_refusal(existing_checkout_id: Option<String>) -> Response {
+    let states: Vec<&str> = [
+        CryptoInvoiceStatus::AwaitingPayment,
+        CryptoInvoiceStatus::Detected,
+        CryptoInvoiceStatus::Confirmed,
+        CryptoInvoiceStatus::Underpaid,
+        CryptoInvoiceStatus::Overpaid,
+        CryptoInvoiceStatus::Expired,
+        CryptoInvoiceStatus::Canceled,
+    ]
+    .iter()
+    .map(|s| s.as_str())
+    .collect();
+    (
+        axum::http::StatusCode::CONFLICT,
+        Json(serde_json::json!({
+            "error": "use_crypto_checkout",
+            "reason": "on-chain settlement uses the crypto checkout endpoint, not the fiat gateway",
+            "endpoint": CRYPTO_CHECKOUT_ENDPOINT,
+            "requires": ["amount_cents", "rate_micros"],
+            "settlement_states": states,
+            "fiat_checkout_id": existing_checkout_id,
+            "note": "underpaid and expired settlements are never auto-credited; see the crypto invoice surface",
+        })),
+    )
+        .into_response()
+}
 
 /// Checkout request body — server-known plan_code only, no amount.
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -87,6 +131,15 @@ pub async fn create_checkout(
         },
     };
 
+    // Crypto routing (Part A A104): on-chain settlement is a separate domain
+    // with its own frozen-quote endpoint. Refuse HERE, before any durable
+    // write, so a misrouted crypto request never persists a pending fiat
+    // checkout that can never settle. The fiat body carries no amount/rate,
+    // and inventing one would be a fabricated money path.
+    if provider == BillingProviderKind::Crypto {
+        return crypto_routing_refusal(None);
+    }
+
     // Require idempotency key
     if body.idempotency_key.trim().is_empty() {
         return (axum::http::StatusCode::BAD_REQUEST, Json(serde_json::json!({"error":"missing_idempotency_key","reason":"idempotency_key is required"}))).into_response();
@@ -118,6 +171,12 @@ pub async fn create_checkout(
         }
     };
     if let Some(existing) = existing {
+        // A legacy crypto record (written before early routing existed) can
+        // never settle through the fiat gateway. Route the caller to the
+        // crypto domain rather than replaying it with manual instructions.
+        if existing.provider == BillingProviderKind::Crypto {
+            return crypto_routing_refusal(Some(existing.id.to_string()));
+        }
         let resp = CheckoutResponse {
             id: existing.id.to_string(),
             organization_id: existing.organization_id.to_string(),
@@ -242,5 +301,48 @@ mod tests {
         // checkout handler must reject unknown provider rather than silently falling back to manual
         let unknown = "unknown_provider";
         assert!(BillingProviderKind::parse(unknown).is_none());
+    }
+
+    #[test]
+    fn crypto_provider_routes_to_the_crypto_domain_not_a_fiat_record() {
+        // "crypto" is a known provider, but it belongs to the on-chain
+        // settlement domain. The fiat surface must route, not persist.
+        assert_eq!(
+            BillingProviderKind::parse("crypto"),
+            Some(BillingProviderKind::Crypto)
+        );
+        let resp = crypto_routing_refusal(None);
+        assert_eq!(resp.status(), axum::http::StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn the_crypto_routing_body_names_the_endpoint_and_terminal_states() {
+        let resp = crypto_routing_refusal(None);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .expect("body");
+        let body: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(body["error"], "use_crypto_checkout");
+        assert_eq!(body["endpoint"], "/api/saas/crypto/checkout");
+        assert_eq!(body["requires"][0], "amount_cents");
+        assert_eq!(body["requires"][1], "rate_micros");
+        let states = body["settlement_states"].as_array().expect("states");
+        let codes: Vec<&str> = states.iter().filter_map(|v| v.as_str()).collect();
+        // The caller must be able to expect the non-credit terminal states.
+        assert!(codes.contains(&"underpaid"), "{codes:?}");
+        assert!(codes.contains(&"expired"), "{codes:?}");
+        assert!(codes.contains(&"confirmed"), "{codes:?}");
+        assert!(body["fiat_checkout_id"].is_null());
+    }
+
+    #[tokio::test]
+    async fn a_legacy_crypto_replay_references_the_dangling_record() {
+        let resp = crypto_routing_refusal(Some("legacy-id".into()));
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .expect("body");
+        let body: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(body["error"], "use_crypto_checkout");
+        assert_eq!(body["fiat_checkout_id"], "legacy-id");
     }
 }

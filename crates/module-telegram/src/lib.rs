@@ -29,8 +29,22 @@ pub mod api;
 pub mod callbacks;
 pub mod commands;
 pub mod consent;
+pub mod copy_menu;
+pub mod i18n;
+pub mod menu;
+pub mod menu_state;
+pub mod orders_menu;
+pub mod panel;
+pub mod port_views;
+pub mod positions_view;
+pub mod referral_menu;
+pub mod settings;
+pub mod snipe_menu;
 pub mod trade_port;
 pub mod trade_session;
+pub mod ux;
+pub mod ux_callback;
+pub mod wallets;
 
 pub use commands::{
     ChatLink, LinkDeny, MemoryStores, TradeConsole, TradeConsoleConfig, TradeStores,
@@ -38,6 +52,11 @@ pub use commands::{
 pub use consent::{
     Consent, ConsentBounds, ConsentError, ConsentScope, ConsentStatus, ConsentStore,
     InMemoryConsentStore, CONSENT_PHRASE,
+};
+pub use menu_state::{MenuState, PendingMenuAction};
+pub use port_views::{
+    CopyAction, CopySettings, FollowedLeader, OrderKind, OrderSummary, PositionPage,
+    PositionSummary, ReferralSummary, SnipeAction, SnipeSettings, WalletSummary,
 };
 pub use trade_port::{
     ExecutionReceipt, FakeTradePort, OrderRequest, OrgRiskLimits, PortError, PortMode, TradeAction,
@@ -68,6 +87,15 @@ pub struct TelegramBot {
     /// priority over `trade_desk` for `/buy`, `/sell`, `/consent`, `/confirm`,
     /// `/cancel` and `/pending`.
     trade_console: Option<Arc<commands::TradeConsole>>,
+    /// Optional durable per-user UX settings store (server wiring). When
+    /// absent the bot uses the in-memory store; a durable backend failure is
+    /// surfaced honestly by the UX, never silently defaulted.
+    settings_store: Option<Arc<dyn settings::SettingsStore>>,
+    /// Optional read-only market-data source for `/panel`.
+    panel_source: Option<Arc<dyn panel::PanelDataSource>>,
+    /// Optional account-menu context (Part A batch 19). Without it the main
+    /// menu shows no account buttons and every account tap is refused.
+    menu_context: Option<Arc<dyn ux::MenuContext>>,
 }
 
 impl TelegramBot {
@@ -99,6 +127,9 @@ impl TelegramBot {
             alert_chat_id,
             trade_desk: None,
             trade_console: None,
+            settings_store: None,
+            panel_source: None,
+            menu_context: None,
         }))
     }
 
@@ -112,7 +143,34 @@ impl TelegramBot {
             alert_chat_id,
             trade_desk: None,
             trade_console: None,
+            settings_store: None,
+            panel_source: None,
+            menu_context: None,
         }
+    }
+
+    /// Attach a durable per-user settings store (server wiring). The UX
+    /// refuses actions honestly when this backend cannot read or write.
+    #[must_use]
+    pub fn with_settings_store(mut self, store: Arc<dyn settings::SettingsStore>) -> Self {
+        self.settings_store = Some(store);
+        self
+    }
+
+    /// Attach a read-only market-data source for the token panel.
+    #[must_use]
+    pub fn with_panel_source(mut self, source: Arc<dyn panel::PanelDataSource>) -> Self {
+        self.panel_source = Some(source);
+        self
+    }
+
+    /// Attach the account-menu context (Part A batch 19): the port the
+    /// wallets/positions/orders/copy/snipe/referral menus read from, and the
+    /// chat-to-organization resolution that keeps them tenant-scoped.
+    #[must_use]
+    pub fn with_menu_context(mut self, ctx: Arc<dyn ux::MenuContext>) -> Self {
+        self.menu_context = Some(ctx);
+        self
     }
 
     /// Attach the trade desk (server wiring supplies the executor and the
@@ -165,6 +223,22 @@ impl TelegramBot {
 
         let cfg = self.state.config_snapshot().await;
         let poll_timeout = cfg.telegram.poll_interval_secs.clamp(5, 60);
+        // Part A batch 7: the UX surface (i18n, settings, menus, panel, signed
+        // callbacks). Built once from the startup config; an invalid shared
+        // trade secret fails closed here rather than silently downgrading.
+        let settings_store: Arc<dyn settings::SettingsStore> = self
+            .settings_store
+            .clone()
+            .unwrap_or_else(|| Arc::new(settings::MemorySettingsStore::new()));
+        let mut ux = ux::Ux::new(settings_store, cfg.telegram.callback_rate_limit_per_min)
+            .map_err(bot_core::error::BotError::config)?;
+        if let Some(source) = &self.panel_source {
+            ux = ux.with_panel_source(Arc::clone(source));
+        }
+        if let Some(ctx) = &self.menu_context {
+            ux = ux.with_menu_context(Arc::clone(ctx));
+        }
+        let ux = std::sync::Arc::new(ux);
         info!("telegram control bot polling for commands");
 
         let mut offset: i64 = 0;
@@ -194,7 +268,7 @@ impl TelegramBot {
                 // Inline-keyboard taps (trade confirmations) first — they
                 // carry no message text and must never fall through.
                 if let Some(query) = update.callback_query.clone() {
-                    self.handle_callback_query(&query).await;
+                    self.handle_callback_query(&query, &ux).await;
                     continue;
                 }
                 let Some(message) = update.message else {
@@ -246,6 +320,43 @@ impl TelegramBot {
                         response: None,
                     });
 
+                // Part A batch 7: UX commands (/menu, /language, /settings,
+                // /panel) are intercepted here. They never move money and
+                // never touch the trade console; anything else falls through
+                // to the pre-existing dispatcher unchanged.
+                if let Some(ux_cmd) = ux::parse_ux_command(&text, &tg.prefix) {
+                    let reply = ux
+                        .handle_command(
+                            ux_cmd,
+                            chat_id,
+                            user_id.unwrap_or(0),
+                            &tg,
+                            chrono::Utc::now().timestamp(),
+                        )
+                        .await;
+                    self.send_ux_reply(chat_id, &reply, &tg.parse_mode).await;
+                    continue;
+                }
+                // Part A batch 19 (A075): a bare mint or an accepted
+                // token-page link opens the panel without a /panel prefix.
+                // This runs AFTER the UX commands and only for text that is
+                // not a command, so the consent flow, the trade desk and
+                // every existing command keep their exact meaning. A paste
+                // that the parser refuses still gets an explained reply.
+                if commands::is_free_text_paste(&text, &tg.prefix) {
+                    let paste = text.trim().trim_start_matches(tg.prefix.trim()).trim();
+                    let reply = ux
+                        .handle_command(
+                            ux::UxCommand::Panel(Some(paste.to_string())),
+                            chat_id,
+                            user_id.unwrap_or(0),
+                            &tg,
+                            chrono::Utc::now().timestamp(),
+                        )
+                        .await;
+                    self.send_ux_reply(chat_id, &reply, &tg.parse_mode).await;
+                    continue;
+                }
                 let command = parse_command(&text, &tg.prefix);
                 // BATCH 04: the consent-gated console takes priority for the
                 // commands it owns when it is attached. Everything else falls
@@ -319,12 +430,41 @@ impl TelegramBot {
 }
 
 impl TelegramBot {
-    /// Resolve one inline-keyboard tap through the trade desk.
-    async fn handle_callback_query(&self, query: &api::CallbackQuery) {
+    /// Resolve one inline-keyboard tap. UX navigation buttons (Part A batch
+    /// 7) are tried first; a payload that is not ours falls through to the
+    /// trade desk exactly as before.
+    async fn handle_callback_query(&self, query: &api::CallbackQuery, ux: &ux::Ux) {
         let Some(data) = query.data.clone() else {
             return;
         };
         let user_id = query.from.as_ref().map(|u| u.id).unwrap_or(0);
+        // UX callbacks edit the TAPPER's own per-user settings and re-render
+        // menus; they never move money. A foreign payload falls through.
+        if let Some(chat_id) = query.message.as_ref().map(|m| m.chat.id) {
+            let cfg = self.state.config_snapshot().await;
+            let outcome = ux
+                .handle_callback(
+                    &data,
+                    chat_id,
+                    user_id,
+                    &cfg.telegram,
+                    chrono::Utc::now().timestamp(),
+                )
+                .await;
+            match outcome {
+                ux::UxCallbackOutcome::NotOurs => { /* fall through to the desk */ }
+                ux::UxCallbackOutcome::Denied { toast } => {
+                    let _ = self.api.answer_callback_query(&query.id, &toast).await;
+                    return;
+                }
+                ux::UxCallbackOutcome::Handled { toast, reply } => {
+                    let _ = self.api.answer_callback_query(&query.id, &toast).await;
+                    self.send_ux_reply(chat_id, &reply, &cfg.telegram.parse_mode)
+                        .await;
+                    return;
+                }
+            }
+        }
         let Some(desk) = &self.trade_desk else {
             // Keyboard from a desk that no longer exists (restart): ack it
             // so the client spinner stops.
@@ -378,6 +518,25 @@ impl TelegramBot {
         };
         if let Err(e) = result {
             warn!(error = %e, "failed to send trade reply");
+        }
+    }
+
+    /// Send a UX reply (Part A batch 7), attaching its keyboard when present.
+    async fn send_ux_reply(&self, chat_id: i64, reply: &ux::UxReply, parse_mode: &str) {
+        let result = match &reply.keyboard {
+            Some(kb) => {
+                self.api
+                    .send_message_with_keyboard(chat_id, &reply.text, Some(parse_mode), kb)
+                    .await
+            }
+            None => {
+                self.api
+                    .send_message(chat_id, &reply.text, Some(parse_mode))
+                    .await
+            }
+        };
+        if let Err(e) = result {
+            warn!(error = %e, "failed to send UX reply");
         }
     }
 }
@@ -462,6 +621,22 @@ pub fn menu() -> Vec<BotCommand> {
             description: "Pending trade commands".into(),
         },
         BotCommand {
+            command: "menu".into(),
+            description: "Open the control menu (buttons)".into(),
+        },
+        BotCommand {
+            command: "language".into(),
+            description: "UI language: /language en|bn".into(),
+        },
+        BotCommand {
+            command: "settings".into(),
+            description: "Your UX settings (language, alerts, slippage)".into(),
+        },
+        BotCommand {
+            command: "panel".into(),
+            description: "Token card: /panel <mint> (read-only)".into(),
+        },
+        BotCommand {
             command: "help".into(),
             description: "Show this help".into(),
         },
@@ -487,10 +662,29 @@ pub async fn spawn_with_console(
     console: Option<Arc<commands::TradeConsole>>,
     tenant_org: Option<uuid::Uuid>,
 ) -> BotResult<Option<tokio::task::JoinHandle<()>>> {
+    spawn_with_services(state, console, tenant_org, None, None).await
+}
+
+/// Spawn the bot with optional durable UX settings and a read-only panel
+/// market-data source attached (Part A batch 11 server wiring). The tenant
+/// RLS scope wraps the whole spawned future exactly as [`spawn_with_console`].
+pub async fn spawn_with_services(
+    state: Shared,
+    console: Option<Arc<commands::TradeConsole>>,
+    tenant_org: Option<uuid::Uuid>,
+    settings_store: Option<Arc<dyn settings::SettingsStore>>,
+    panel_source: Option<Arc<dyn panel::PanelDataSource>>,
+) -> BotResult<Option<tokio::task::JoinHandle<()>>> {
     match TelegramBot::new(state.clone()).await? {
         Some(mut bot) => {
             if let Some(console) = console {
                 bot = bot.with_trade_console(console);
+            }
+            if let Some(store) = settings_store {
+                bot = bot.with_settings_store(store);
+            }
+            if let Some(source) = panel_source {
+                bot = bot.with_panel_source(source);
             }
             let bot = Arc::new(bot);
             let handle = tokio::spawn(async move {
@@ -510,6 +704,25 @@ pub async fn spawn_with_console(
         }
         None => Ok(None),
     }
+}
+
+/// Test-only serialization for the process-global `TELEGRAM_TRADE_SECRET`.
+///
+/// Batch 15 found a REAL flake here, not a hypothetical one:
+/// `callbacks::tests::env_loading_accepts_hex_and_rejects_junk` sets that env
+/// var to `"zzzz"` and `"00ff"` to prove fail-closed parsing, while every
+/// `ux::tests` case builds `Ux::new(..).unwrap()`, which reads the SAME var via
+/// `UxSigner::from_env_or_random()`. A neighbour's junk value makes that
+/// constructor return `Err`, so the `unwrap()` panics. Two modules, one test
+/// binary, one shared variable.
+///
+/// Both the mutator and every reader hold this lock for their WHOLE body. A
+/// tokio mutex so async tests may hold it across `.await` without tripping
+/// `clippy::await_holding_lock`; sync tests use `blocking_lock()`. This binary
+/// is its own process, so a crate-root lock is exactly the right scope.
+#[cfg(test)]
+pub(crate) mod test_env {
+    pub static PROCESS_ENV: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 }
 
 #[cfg(test)]

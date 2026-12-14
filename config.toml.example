@@ -144,6 +144,7 @@ max_drawdown_pct = 0.0                       # same as a fraction of capital_bas
 killed_venues = []                           # venues refused for NEW entries, e.g. ["polymarket", "pump.fun"]
 killed_strategies = []                       # strategy labels refused for NEW entries, e.g. ["copy:<leader pubkey>"]
 accounting_reconcile_interval_secs = 60      # module positions / trades vs the global ledger (0 = startup only)
+entry_reservation_ttl_secs = 300             # how long an accepted, unsettled entry holds aggregate capacity (1..=3600)
 
 [global_risk.reference_rates]                # quote asset → reference units; maintained by the operator
 USDC = 1.0
@@ -228,10 +229,55 @@ launch_dataset_chunk_max_records = 1000
 launch_dataset_chunk_max_bytes = 4194304
 launch_dataset_channel_capacity = 1024
 
+# Bonding-curve -> AMM migration watcher (Part A). Curve progress is computed
+# from INTEGER reserves; "final stretch" arms the fast poll, and after the
+# curve completes the watcher looks for the PumpSwap CreatePool instruction.
+# act_on_migration = false means observe/report only.
+[sniper.migration]
+enabled = false
+poll_interval_ms = 500
+final_stretch_pct = 90                       # 1..100
+pool_watch_secs = 120                        # how long to wait for CreatePool after completion
+per_mint_cooldown_secs = 60
+act_on_migration = false
+
+# Social signal intake (Part A). A post yields a CANDIDATE mint that must
+# still pass every sniper gate — require_all_gates cannot be turned off.
+# Each source needs an explicit target and layout_verified = true (current
+# docs or a recorded fixture); an unverified feed shape is refused.
+[sniper.social]
+enabled = false
+max_post_age_secs = 120
+require_all_gates = true
+# [[sniper.social.sources]]
+# kind = "telegram_channels"                 # "x_feed" | "telegram_channels"
+# enabled = false
+# target = "@some_channel"
+# credential_env = "X_BEARER_TOKEN"
+# layout_verified = false
+# poll_interval_secs = 15
+
+# Third-party risk intelligence (Part A). Every provider is OFF by default,
+# needs an explicit base_url, and must be layout_verified before it is
+# queried. fail_closed = true means an unreachable ENABLED provider REFUSES
+# the entry instead of silently skipping its gate.
+[sniper.risk_intel]
+fail_closed = true
+verdict_ttl_secs = 60
+# [[sniper.risk_intel.providers]]
+# name = "rugcheck"                          # rugcheck | goplus | birdeye | dexscreener
+# enabled = false
+# base_url = ""                              # no endpoint is guessed
+# api_key_env = "RUGCHECK_API_KEY"
+# layout_verified = false
+# timeout_ms = 2000
+# breaker_failure_threshold = 3
+# breaker_open_ms = 30000
+
 # --- Module 2: copy trading --------------------------------------------------
 [copy]
 enabled = false
-feed = "pumpportal"                          # "pumpportal" | "logs_poll" | "transaction_subscribe"
+feed = "transaction_subscribe"               # "transaction_subscribe" (default, Geyser push) | "logs_poll" | "pumpportal" (opt-in)
 poll_interval_ms = 2000
 poll_signature_limit = 25
 slippage_pct = 20.0
@@ -252,6 +298,28 @@ min_mirror_sol = 0.0                         # refuse mirrors smaller than this 
 reconcile_interval_secs = 60                 # leader-vs-follower reconciliation cadence (0 = never)
 reconcile_auto_exit = false                  # true = SELL a mirrored position whose leader fully exited
 recovery_lookback_hours = 24                 # re-seed dedup from the durable journal after a restart (0 = off)
+durable_replay = true                        # persist the per-leader signature cursor; resume AFTER it on reconnect
+
+# Leader discovery / scoring (Part A). REALIZED PnL from closed round trips
+# only — never an open position's mark. A wallet below min_samples is never
+# ranked, and wash/self-transfer round trips are excluded before scoring.
+# Discovery only PROPOSES wallets; following one still needs a [[copy.wallets]]
+# entry (or the tenant's own watch list).
+[copy.discovery]
+enabled = false
+refresh_interval_secs = 900                  # 0 = never (refused while enabled)
+min_samples = 20                             # closed round trips required before a score exists
+windows = ["7d", "30d"]                      # "7d" | "30d" | "90d" | "all"
+exclude_wash = true
+wash_min_hold_secs = 3                       # legs closer than this look like a wash
+max_candidates = 50
+method_version = "leader-score-v1"           # persisted with every derived row
+
+# Tenant tracked-wallet registry (Part A, migration 0084).
+[copy.wallet_tracker]
+enabled = false
+persist_cursor = true
+initial_lookback_secs = 300                  # a wallet with no cursor never replays unlimited history
 
 # Tracked wallets ("leaders"). Each entry sizes its own mirrors:
 #   fixed_sol              -> spend this much SOL per copy (ignores fraction)
@@ -399,6 +467,13 @@ prefix = ""                                  # require this text prefix before c
 trading_enabled = false                      # env: TELEGRAM_TRADING_ENABLED
 trading_max_order_lamports = 0               # env: TELEGRAM_TRADING_MAX_ORDER_LAMPORTS; 0 = console off
 trading_daily_cap_lamports = 0               # env: TELEGRAM_TRADING_DAILY_CAP_LAMPORTS; must be >= max order
+# UX (Part A). Locale files locales/en.json and locales/bn.json carry the
+# SAME key set; a missing key is a build-time test failure, not a fallback.
+default_language = "en"                      # "en" | "bn"; env: TELEGRAM_DEFAULT_LANGUAGE
+panel_enabled = false                        # token card / paste-CA panel (read-only + the SAME consent gate)
+panel_max_age_secs = 300                     # max age of a persisted candle the panel may show; 0 = mint only (no cached figures)
+callback_ttl_secs = 120                      # signed inline-button payload lifetime; expired taps are refused
+callback_rate_limit_per_min = 30             # per-user tap budget; 0 refuses every tap (fail-closed)
 
 # --- Control-plane API + dashboard -------------------------------------------
 [api]
@@ -584,6 +659,83 @@ vault = ""
 jupiter_fee_account = ""
 bps = 0
 min_fee_lamports = 10000
+
+# --- Realized platform revenue (Part A, disabled by default) -------------------
+# An ASSESSED fee (above, migrations 0076/0077) is not revenue. A row lands in
+# platform_revenue_ledger (0081) only against a proven fact — a confirmed fill
+# or a realized settlement — once per (organization, intent, surface).
+# confirmed_only cannot be turned off: an unproven broadcast is not revenue.
+[platform_revenue]
+enabled = false
+confirmed_only = true
+post_paper = false                           # paper rows are labelled paper_model, never live money
+csv_max_rows = 100000                        # operator export ceiling (0 refuses the export)
+
+# --- Transaction landing (Part A, disabled by default) -------------------------
+# Routes accept an ALREADY-SIGNED transaction; acceptance is NOT landing.
+# A route is usable only when enabled + url set + layout_verified = true.
+# No endpoint or minimum tip is ever guessed: verify the provider's current
+# docs (or record a fixture) before flipping layout_verified.
+[landing]
+enabled = false
+parallel_send = true                         # same signed bytes to every healthy route, first ack wins
+first_ack_timeout_ms = 2000
+breaker_failure_threshold = 3
+breaker_open_ms = 15000
+# [[landing.providers]]
+# name = "jito"                              # jito|helius|nozomi|zeroslot|nextblock|bloxroute|astralane|blockrazor
+# url = ""                                   # REQUIRED; empty = the route refuses to send
+# enabled = false
+# layout_verified = false
+# min_tip_lamports = 0
+# timeout_ms = 1500
+
+[landing.tip]
+mode = "fixed"                               # "fixed" | "percentile"
+floor_lamports = 0
+ceiling_lamports = 1000000
+percentile = 50                              # 1..100
+escalate_after_ms = 0                        # 0 = never escalate
+
+# ShredStream intake. Compiled only with the `shredstream` cargo feature;
+# without it the adapter refuses at runtime rather than pretending to listen.
+[landing.shredstream]
+enabled = false
+endpoint = ""
+regions = []
+auth_token_env = "SHREDSTREAM_AUTH_TOKEN"
+
+# --- Public market data (Part A) -----------------------------------------------
+# Integer OHLC built from the observed trade tape. Prices are MICROS of quote
+# per whole base token; volumes are raw base units and quote micros. Gap
+# buckets are flat, zero-volume and marked is_gap_fill — never activity.
+[market_data]
+candles_enabled = false
+timeframes = ["1m", "5m", "1h"]              # "1s" | "1m" | "5m" | "1h"
+persist = false                              # requires candles_enabled; writes market_candles (0083)
+flush_interval_secs = 5                      # drain changed buckets this often; failed write = retained + retried
+retention_days = 30                          # 0 = keep everything
+max_buckets_per_series = 4096
+gap_fill = true
+late_correction_ms = 5000                    # fold a late trade into an existing bucket
+token_meta_ttl_secs = 3600                   # 0 = no caching
+token_meta_max_entries = 4096
+
+# --- SaaS billing settlement (Part A) ------------------------------------------
+# Fiat providers (Stripe/Paddle) keep their own env secrets. The crypto path
+# settles an invoice on chain: the quote rate is FROZEN at creation with its
+# source, and credit requires required_confirmations — detected is not paid.
+[billing.crypto]
+enabled = false
+chain = "solana"                             # only solana has a verified adapter
+asset = "USDC"                               # "SOL" | "USDC"
+pay_to = ""                                  # REQUIRED; empty = the adapter refuses to quote
+asset_mint = ""                              # REQUIRED; never derived from a symbol
+decimals = 6
+required_confirmations = 1
+invoice_ttl_secs = 3600
+rate_source = ""                             # REQUIRED; an unpriced invoice cannot be settled
+live_env = "LIVE_BILLING"                    # live chain reads need this env = 1
 
 # --- Signing / key custody -----------------------------------------------------
 # provider selects the signing backend. Only "local" (keypair material via

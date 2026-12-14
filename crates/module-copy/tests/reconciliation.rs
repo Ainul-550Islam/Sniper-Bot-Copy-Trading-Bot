@@ -352,3 +352,116 @@ async fn unfollowed_leader_with_open_position_is_flagged_not_sold() {
     assert_eq!(report.findings[0].action, ReconAction::Flag);
     assert_eq!(w.state.open_positions_for(BotModule::Copy).await.len(), 1);
 }
+
+/// The chain was asked about our entry and answered "it never landed". The
+/// leader selling is then NOT a reason to sell: we hold nothing. Reconciliation
+/// must flag it and leave the cleanup to recovery, instead of booking a
+/// speculative fill against tokens that were never received.
+#[tokio::test]
+async fn a_leader_exit_never_sells_an_entry_reconciled_as_not_landed() {
+    use std::sync::atomic::Ordering;
+
+    let mut w = CopyWorld::new(copy_config()).await;
+    let store = Arc::new(MemoryCopyStore::new());
+    w.attach_store(store.clone()).await;
+    assert_eq!(w.process(&w.buy(41)).await.stage, CopyStage::Filled);
+    let p = w.state.open_positions_for(BotModule::Copy).await[0].clone();
+    let sig = p.entry_signature.clone().expect("booked entry signature");
+
+    // The production reconciliation path, not a hand-edited ledger row.
+    let rec = bot_core::execution::ledger()
+        .reconcile_signature(&sig, false, "chain has no such transaction")
+        .await
+        .expect("the entry signature is known");
+    assert_eq!(rec.state, bot_core::execution::ExecutionState::Reconciled);
+    assert!(rec.failure.is_some(), "{rec:?}");
+
+    // Observe the leader's sell without mirroring it, then enable auto-exit.
+    let mut cfg = w.cfg.clone();
+    cfg.copy.mirror_exits = false;
+    w.reload(cfg.clone()).await;
+    let sell = w.sell(42);
+    assert_eq!(
+        w.process(&sell).await.rejection.unwrap().reason,
+        RejectReason::MirrorExitsDisabled
+    );
+    cfg.copy.mirror_exits = true;
+    cfg.copy.reconcile_auto_exit = true;
+    w.reload(cfg.clone()).await;
+    let sends = w.node.sends.load(Ordering::SeqCst);
+
+    let report = w.bot.reconcile_once(&cfg).await;
+    let f = report
+        .findings
+        .iter()
+        .find(|f| f.kind == FindingKind::LeaderExitedWeHold)
+        .expect("the leader's exit is still reported");
+    assert_eq!(
+        f.action,
+        ReconAction::Flag,
+        "a proven-absent entry must not be sold: {:?}",
+        report.findings
+    );
+    assert!(
+        f.detail.contains("never landed"),
+        "the finding must say why: {}",
+        f.detail
+    );
+    assert_eq!(
+        w.node.sends.load(Ordering::SeqCst),
+        sends,
+        "nothing may be broadcast for an entry that never landed"
+    );
+    assert!(
+        w.state
+            .find_open(BotModule::Copy, &w.mint.to_string())
+            .await
+            .is_some(),
+        "reconciliation flags; recovery owns the cleanup"
+    );
+}
+
+/// Control for the test above: the SAME leader exit against an entry the chain
+/// reconciled as LANDED is mirrored. Without this, a blanket "never auto-exit"
+/// bug would also pass.
+#[tokio::test]
+async fn a_leader_exit_mirrors_when_the_entry_reconciled_as_landed() {
+    let mut w = CopyWorld::new(copy_config()).await;
+    let store = Arc::new(MemoryCopyStore::new());
+    w.attach_store(store.clone()).await;
+    assert_eq!(w.process(&w.buy(43)).await.stage, CopyStage::Filled);
+    let p = w.state.open_positions_for(BotModule::Copy).await[0].clone();
+    let sig = p.entry_signature.clone().expect("booked entry signature");
+    let rec = bot_core::execution::ledger()
+        .reconcile_signature(&sig, true, "chain confirmed the entry")
+        .await
+        .expect("the entry signature is known");
+    assert_eq!(rec.state, bot_core::execution::ExecutionState::Reconciled);
+    assert!(rec.failure.is_none(), "{rec:?}");
+
+    let mut cfg = w.cfg.clone();
+    cfg.copy.mirror_exits = false;
+    w.reload(cfg.clone()).await;
+    let sell = w.sell(44);
+    assert_eq!(
+        w.process(&sell).await.rejection.unwrap().reason,
+        RejectReason::MirrorExitsDisabled
+    );
+    cfg.copy.mirror_exits = true;
+    cfg.copy.reconcile_auto_exit = true;
+    w.reload(cfg.clone()).await;
+
+    let report = w.bot.reconcile_once(&cfg).await;
+    assert!(
+        matches!(
+            report
+                .findings
+                .iter()
+                .find(|f| f.kind == FindingKind::LeaderExitedWeHold)
+                .map(|f| &f.action),
+            Some(ReconAction::MirrorExit { fraction, .. }) if *fraction == 1.0
+        ),
+        "{:?}",
+        report.findings
+    );
+}

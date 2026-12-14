@@ -14,7 +14,7 @@
 //! export VAULT_ADDR=http://127.0.0.1:8200
 //! export VAULT_TOKEN=root
 //! export VAULT_TRANSIT_KEY=sniper-ed25519
-//! cargo test -p sniper-suite --test vault_live_transit -- --ignored --nocapture
+//! cargo test -p sniper-suite --test vault_live_transit -- --nocapture
 //! ```
 //!
 //! Every signature asserted below was produced by Vault's own transit engine
@@ -29,6 +29,13 @@ use bot_core::custody::{
 use bot_core::tenant::OrganizationId;
 use sniper_suite::custody::vault::{VaultClient, VaultConfig, VaultCustodyProvider};
 use solana_sdk::pubkey::Pubkey;
+
+/// Process-env serialization for THIS test binary (batch 15).
+///
+/// Each file under `tests/` is its own process, so a file-local lock is exactly
+/// the right scope: these tests set live/credential env vars that other tests
+/// in the same binary read. Held for the whole test body.
+static PROCESS_ENV: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn live_config() -> Option<VaultConfig> {
     let addr = std::env::var("VAULT_ADDR").unwrap_or_default();
@@ -158,6 +165,7 @@ async fn live_vault_sign_and_verify() {
 /// key that does not exist, and a bad token.
 #[tokio::test]
 async fn live_vault_fails_closed_on_real_service() {
+    let _env = PROCESS_ENV.lock().await;
     let Some(config) = live_config() else { return };
     let provider = VaultCustodyProvider::new(config.clone());
 

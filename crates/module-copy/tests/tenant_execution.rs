@@ -240,6 +240,23 @@ impl TenantCopySink for RecordingSink {
         self.0.lock().unwrap().push(outcome.clone());
         Ok(())
     }
+
+    async fn record_fill(
+        &self,
+        _context: &CopyTenantContext,
+        _trade: &bot_core::models::Trade,
+    ) -> bot_core::error::BotResult<()> {
+        Ok(())
+    }
+
+    async fn record_policy(
+        &self,
+        _context: &CopyTenantContext,
+        _event_id: &str,
+        _snapshot: &module_copy::policy_snapshot::CopyPolicySnapshot,
+    ) -> bot_core::error::BotResult<()> {
+        Ok(())
+    }
 }
 
 #[tokio::test]
@@ -376,6 +393,23 @@ impl TenantCopySink for PositionWitnessSink {
         Ok(())
     }
 
+    async fn record_fill(
+        &self,
+        _context: &CopyTenantContext,
+        _trade: &bot_core::models::Trade,
+    ) -> bot_core::error::BotResult<()> {
+        Ok(())
+    }
+
+    async fn record_policy(
+        &self,
+        _context: &CopyTenantContext,
+        _event_id: &str,
+        _snapshot: &module_copy::policy_snapshot::CopyPolicySnapshot,
+    ) -> bot_core::error::BotResult<()> {
+        Ok(())
+    }
+
     async fn record_position(
         &self,
         context: &CopyTenantContext,
@@ -388,11 +422,20 @@ impl TenantCopySink for PositionWitnessSink {
     }
 }
 
-/// Witness current unsafe behavior, not an isolation guarantee. Position has
-/// no tenant identity, so sharing AppState causes each tenant's startup pump
-/// to attribute the same pre-existing copy position to its own context.
+/// REGRESSION (gap #22, fixed in Batch 22). This test used to WITNESS the
+/// defect: a pre-existing copy position on a shared `AppState` was projected
+/// into BOTH tenants' sinks, because `Position` carries no tenant identity and
+/// the pump forwarded every `source == Copy` row.
+///
+/// The projection now asserts ownership from the executor's own mirror
+/// outcomes and its tenant-scoped link journal, so a position neither executor
+/// opened is projected by NEITHER. The assertion is inverted deliberately:
+/// if this ever fails again, cross-attribution is back.
+///
+/// See `tests/tenant_position_isolation.rs` for the full two-tenant proof
+/// (own positions, background exits, late joiners, restart seeding).
 #[tokio::test]
-async fn shared_app_state_currently_projects_one_position_into_two_tenant_sinks() {
+async fn a_shared_app_state_position_is_projected_into_neither_tenant_sink() {
     use bot_core::models::{Position, TradeSource};
     let shared = AppState::new(AppConfig::from_defaults());
     let position = Position::new(
@@ -445,16 +488,28 @@ async fn shared_app_state_currently_projects_one_position_into_two_tenant_sinks(
     .with_copy_sink(Arc::new(PositionWitnessSink(std::sync::Mutex::new(Some(
         tx_b,
     )))));
-    let a = tokio::time::timeout(std::time::Duration::from_secs(5), rx_a)
-        .await
-        .expect("A projection stalled")
-        .expect("A sink closed");
-    let b = tokio::time::timeout(std::time::Duration::from_secs(5), rx_b)
-        .await
-        .expect("B projection stalled")
-        .expect("B sink closed");
-    assert_eq!(a, (org_a, "shared-position".to_string()));
-    assert_eq!(b, (org_b, "shared-position".to_string()));
+    // Neither sink may be offered the unowned position. A short settle is the
+    // only way to observe an ABSENCE from a spawned pump.
+    for _ in 0..40 {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let mut rx_a = rx_a;
+    let mut rx_b = rx_b;
+    assert!(
+        matches!(
+            rx_a.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ),
+        "tenant A must not be offered a position it never opened"
+    );
+    assert!(
+        matches!(
+            rx_b.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ),
+        "tenant B must not be offered a position it never opened"
+    );
+    let _ = (org_a, org_b);
 }
 
 /// Witness current cross-tenant collision with independent AppStates and a

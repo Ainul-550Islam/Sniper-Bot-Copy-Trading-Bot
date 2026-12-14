@@ -324,6 +324,7 @@ mod tests {
 
     #[test]
     fn env_loading_accepts_hex_and_rejects_junk() {
+        let _env = crate::test_env::PROCESS_ENV.blocking_lock();
         std::env::remove_var(TRADE_SECRET_ENV);
         assert!(CallbackSecret::from_env().is_ok(), "unset -> random");
         std::env::set_var(TRADE_SECRET_ENV, "00ff".repeat(16).as_str());

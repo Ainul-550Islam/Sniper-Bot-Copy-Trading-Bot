@@ -349,6 +349,39 @@ impl RiskStore for DbRiskStore {
         .is_ok()
     }
 
+    async fn renew_entry_reservation(
+        &self,
+        reservation_id: &str,
+        expires_at: chrono::DateTime<chrono::Utc>,
+    ) -> bool {
+        let Ok(organization_id) = bot_core::db::deployment_org::deployment_org_uuid(&self.db).await
+        else {
+            return false;
+        };
+        // CAS on a STILL-ACTIVE row. `expires_at > now()` is the whole point:
+        // `active_entry_reservations` DELETES expired rows, so a late renewal
+        // must fail rather than re-insert capacity another replica may have
+        // already been admitted against. `rows_affected == 0` therefore means
+        // the lease is genuinely lost, not "nothing to do".
+        match sqlx::query(
+            "UPDATE global_risk_entry_reservations
+                SET expires_at = $3
+              WHERE organization_id = $1 AND reservation_id = $2 AND expires_at > now()",
+        )
+        .bind(organization_id)
+        .bind(reservation_id)
+        .bind(expires_at)
+        .execute(self.risk_pool())
+        .await
+        {
+            Ok(done) => done.rows_affected() > 0,
+            Err(error) => {
+                warn!(reservation_id, %error, "global risk reservation renewal failed");
+                false
+            }
+        }
+    }
+
     async fn release_entry_reservation(&self, reservation_id: &str) {
         let Ok(organization_id) = bot_core::db::deployment_org::deployment_org_uuid(&self.db).await
         else {

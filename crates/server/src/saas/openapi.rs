@@ -63,6 +63,31 @@ fn json_response(description: &str, schema: Value) -> Value {
     json!({ "description": description, "content": { "application/json": { "schema": schema } } })
 }
 
+/// GAP 124: the 503 returned when the authoritative module-control store
+/// could not be written. `applied` is `false` for a definitive rejection
+/// (`outcome: not_applied`) but `null` when the commit outcome is unprovable
+/// (`outcome: uncertain`) — the caller must reconcile, never assume the
+/// previous state held. Fail-closed: never a 200 on a failed control write.
+fn module_control_store_unavailable_response() -> Value {
+    json_response(
+        "Authoritative control store unavailable; the action was not confirmed applied. \
+         When outcome is 'uncertain', applied is null and the caller must read the module's \
+         authoritative state and reconcile before retrying.",
+        json!({
+            "type": "object",
+            "required": ["error", "module", "action", "applied", "outcome", "detail"],
+            "properties": {
+                "error": { "type": "string", "enum": ["module_control_store_unavailable"] },
+                "module": { "type": "string" },
+                "action": { "type": "string", "enum": ["enable", "disable"] },
+                "applied": { "type": ["boolean", "null"], "description": "false = definitively not applied; null = outcome uncertain (may have committed)." },
+                "outcome": { "type": "string", "enum": ["not_applied", "uncertain"] },
+                "detail": { "type": "string" }
+            }
+        }),
+    )
+}
+
 /// One operation, with the stable identity consumers code against.
 fn operation(
     id: &str,
@@ -671,7 +696,8 @@ pub fn base_document() -> Value {
                     json!({ "$ref": "#/components/schemas/CheckoutRequest" }),
                     json!({
                         "201": json_response("Checkout created.", json!({ "$ref": "#/components/schemas/CheckoutResponse" })),
-                        "400": error_ref(), "401": error_ref(), "403": error_ref(), "409": error_ref(),
+                        "400": error_ref(), "401": error_ref(), "403": error_ref(),
+                        "409": json_response("provider=crypto is routed to the on-chain settlement domain; no fiat record is written.", json!({ "$ref": "#/components/schemas/CryptoRoutingRefusal" })),
                     }),
                 ),
             },
@@ -1069,7 +1095,8 @@ fn operator_paths() -> Value {
                             "enabled": { "type": "boolean" }
                         }
                     })),
-                    "400": error_ref(), "401": error_ref(), "403": error_ref(), "429": error_ref()
+                    "400": error_ref(), "401": error_ref(), "403": error_ref(), "429": error_ref(),
+                    "503": module_control_store_unavailable_response()
                 })
             )
         },
@@ -1091,7 +1118,8 @@ fn operator_paths() -> Value {
                             "enabled": { "type": "boolean" }
                         }
                     })),
-                    "400": error_ref(), "401": error_ref(), "403": error_ref(), "429": error_ref()
+                    "400": error_ref(), "401": error_ref(), "403": error_ref(), "429": error_ref(),
+                    "503": module_control_store_unavailable_response()
                 })
             )
         },

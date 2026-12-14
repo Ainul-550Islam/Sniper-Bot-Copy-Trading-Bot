@@ -178,15 +178,12 @@ mod tests {
 
     #[tokio::test]
     async fn probe_of_unconfigured_vault_is_unavailable_not_fake_healthy() {
-        let _lock = crate::custody::test_support::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _env = crate::test_env::PROCESS_ENV.lock().await;
         std::env::remove_var("VAULT_ADDR");
         std::env::remove_var("VAULT_TOKEN");
         std::env::remove_var("VAULT_TRANSIT_KEY");
         let (config, state) = VaultConfig::from_env();
         assert!(!state.base_ready());
-        drop(_lock); // release the env lock before awaiting
         let readiness = deployment_readiness(&config).await;
         assert!(!readiness.is_ready());
         assert_eq!(readiness.health_state(), HealthState::Unavailable);
@@ -199,15 +196,12 @@ mod tests {
 
     #[tokio::test]
     async fn probe_of_unreachable_vault_is_unavailable_with_dependency_named() {
-        let _lock = crate::custody::test_support::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _env = crate::test_env::PROCESS_ENV.lock().await;
         std::env::set_var("VAULT_ADDR", "http://127.0.0.1:1");
         std::env::set_var("VAULT_TOKEN", "hvs.readiness.test");
         std::env::set_var("VAULT_TRANSIT_KEY", "k1");
         let (config, state) = VaultConfig::from_env();
         assert!(state.sign_ready());
-        drop(_lock); // release the env lock before awaiting
         let readiness = deployment_readiness(&config).await;
         assert!(!readiness.is_ready());
         assert_eq!(readiness.health_state(), HealthState::Unavailable);

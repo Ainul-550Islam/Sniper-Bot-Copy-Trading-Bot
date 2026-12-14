@@ -194,6 +194,7 @@ fn webhook_secret_for(kind: BillingProviderKind) -> Option<String> {
         BillingProviderKind::Manual => "SAAS_WEBHOOK_SECRET_MANUAL",
         BillingProviderKind::Stripe => "SAAS_WEBHOOK_SECRET_STRIPE",
         BillingProviderKind::Paddle => "SAAS_WEBHOOK_SECRET_PADDLE",
+        BillingProviderKind::Crypto => "SAAS_WEBHOOK_SECRET_CRYPTO",
     };
     std::env::var(var).ok().filter(|v| !v.trim().is_empty())
 }

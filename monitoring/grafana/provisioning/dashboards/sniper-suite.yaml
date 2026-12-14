@@ -1,0 +1,13 @@
+# Grafana dashboard provisioning — loads the sniper-suite overview dashboard.
+apiVersion: 1
+providers:
+  - name: sniper-suite
+    orgId: 1
+    folder: Sniper Suite
+    type: file
+    disableDeletion: false
+    updateIntervalSeconds: 30
+    allowUiUpdates: true
+    options:
+      path: /var/lib/grafana/dashboards/sniper-suite
+      foldersFromFilesStructure: false

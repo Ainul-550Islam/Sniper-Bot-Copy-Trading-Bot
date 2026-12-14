@@ -315,6 +315,7 @@ mod tests {
 
     #[test]
     fn providers_refuse_missing_credentials_without_panicking() {
+        let _env = crate::test_env::PROCESS_ENV.blocking_lock();
         std::env::remove_var("TEST_EMAIL_KEY_ABSENT_XYZ");
         let e = HttpEmailProvider::resend("TEST_EMAIL_KEY_ABSENT_XYZ").unwrap_err();
         assert!(matches!(e, EmailError::Config(_)));
@@ -367,6 +368,7 @@ mod tests {
 
     #[tokio::test]
     async fn sending_with_bad_credentials_surfaces_a_clean_error() {
+        let _env = crate::test_env::PROCESS_ENV.lock().await;
         // An unreachable host must surface as Transport/Timeout, never panic.
         std::env::set_var("TEST_EMAIL_RESEND_KEY", "rk_test_invalid");
         let provider = HttpEmailProvider::resend("TEST_EMAIL_RESEND_KEY").unwrap();

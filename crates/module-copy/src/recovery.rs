@@ -378,20 +378,24 @@ pub fn link_for(
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EntryFate {
-    /// Landed (confirmed / reconciled) or no ledger record to consult.
+    /// Landed (confirmed, or reconciled without a failure) or no ledger record
+    /// to consult.
     Held,
     /// Still ambiguous: submitted / pending / not yet settled.
     Unknown,
-    /// Provably never landed: failed / expired.
+    /// Provably never landed: failed / expired / reconciled AS FAILED.
     Failed,
 }
 
-/// Classify an entry's ledger state. Same rule as the sniper's sweeper.
-pub fn entry_fate(state: Option<ExecutionState>) -> EntryFate {
-    match state {
+/// Classify an entry's ledger RECORD. Same rule as the sniper's sweeper, and
+/// for the same reason: `Reconciled` is a verdict whose content is the failure
+/// class, so a reconciliation that recorded a failure proves the entry never
+/// landed and must be cleaned up rather than treated as a holding.
+pub fn entry_fate(record: Option<&bot_core::execution::ExecutionRecord>) -> EntryFate {
+    match record {
         None => EntryFate::Held,
-        Some(ExecutionState::Confirmed) | Some(ExecutionState::Reconciled) => EntryFate::Held,
-        Some(ExecutionState::Failed) | Some(ExecutionState::Expired) => EntryFate::Failed,
+        Some(r) if r.provably_not_landed() => EntryFate::Failed,
+        Some(r) if r.landed() => EntryFate::Held,
         Some(_) => EntryFate::Unknown,
     }
 }
@@ -601,6 +605,12 @@ pub fn plan_recovery(inputs: &RecoveryInputs) -> RecoveryPlan {
         ) {
             continue;
         }
+        // A reconciliation that recorded a failure is the chain saying the
+        // entry did NOT land. Reconstructing a position from it would invent
+        // a holding out of a proven failure.
+        if record.provably_not_landed() {
+            continue;
+        }
         let position_already_booked = event.side == "buy"
             && record.signature.as_deref().is_some_and(|signature| {
                 inputs
@@ -623,7 +633,7 @@ pub fn plan_recovery(inputs: &RecoveryInputs) -> RecoveryPlan {
         let Some(sig) = p.entry_signature.as_deref().filter(|s| !s.is_empty()) else {
             continue;
         };
-        let fate = entry_fate(by_signature.get(sig).map(|r| r.state));
+        let fate = entry_fate(by_signature.get(sig).copied());
         if fate == EntryFate::Failed {
             actions.push(RecoveryAction::CleanupFailedEntry {
                 position_id: p.id.clone(),
@@ -692,6 +702,32 @@ pub fn plan_recovery(inputs: &RecoveryInputs) -> RecoveryPlan {
 
 #[cfg(test)]
 mod tests {
+    /// A ledger record in `state`, optionally carrying a failure class.
+    fn rec(
+        state: ExecutionState,
+        failure: Option<bot_core::execution::FailureClass>,
+    ) -> bot_core::execution::ExecutionRecord {
+        let now = chrono::Utc::now();
+        bot_core::execution::ExecutionRecord {
+            intent_id: "int-test".into(),
+            module: "copy".into(),
+            label: "entry".into(),
+            wallet: "w".into(),
+            symbol: "MINT".into(),
+            state,
+            attempts: 1,
+            signature: Some("sig".into()),
+            blockhash: None,
+            last_valid_block_height: None,
+            priority_fee_micro_lamports: 0,
+            failure,
+            error: None,
+            created_at: now,
+            updated_at: now,
+            entered_at: std::time::Instant::now(),
+        }
+    }
+
     #[test]
     fn poisoned_memory_store_remains_usable() {
         use super::MemoryCopyStore;
@@ -783,6 +819,98 @@ mod tests {
             "updated_at": Utc::now(),
         });
         serde_json::from_value(json).expect("execution record json")
+    }
+
+    /// A reconciliation that recorded a failure is the chain saying the entry
+    /// never landed. The position the pipeline booked is a phantom, so recovery
+    /// must plan its cleanup — the same verdict the sniper's sweeper acts on.
+    #[test]
+    fn a_reconciled_failure_plans_a_cleanup_not_a_holding() {
+        let mut not_landed = ledger(
+            "entry-failed",
+            "copy-mint",
+            "tx-absent",
+            "mint-x",
+            ExecutionState::Reconciled,
+        );
+        not_landed.failure = Some(bot_core::execution::FailureClass::LandedFailed);
+        let landed = ledger(
+            "entry-ok",
+            "copy-mint",
+            "tx-present",
+            "mint-y",
+            ExecutionState::Reconciled,
+        );
+        let inputs = RecoveryInputs {
+            positions: vec![
+                position("phantom", "mint-x", Some("tx-absent"), Some("leader")),
+                position("real", "mint-y", Some("tx-present"), Some("leader")),
+            ],
+            ledger: vec![not_landed, landed],
+            ..Default::default()
+        };
+        let plan = plan_recovery(&inputs);
+        let cleanups: Vec<&str> = plan
+            .actions
+            .iter()
+            .filter_map(|a| match a {
+                RecoveryAction::CleanupFailedEntry { position_id, .. } => {
+                    Some(position_id.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            cleanups,
+            vec!["phantom"],
+            "only the proven-absent entry may be cleaned up: {:?}",
+            plan.actions
+        );
+    }
+
+    /// An AMBIGUOUS journal event is normally reviewed once the ledger settles
+    /// it. A settlement that says "never landed" must NOT produce a review that
+    /// would reconstruct a holding out of a proven failure.
+    #[test]
+    fn a_reconciled_failure_never_reconstructs_a_position() {
+        let mut ambiguous = journal("evt", "A", "leader-1", "mint-1", 1, None);
+        ambiguous.stage = "AMBIGUOUS".into();
+        ambiguous.intent_id = Some("buy-intent".into());
+
+        let mut not_landed = ledger(
+            "buy-intent",
+            "copy-mint",
+            "tx-buy",
+            "mint-1",
+            ExecutionState::Reconciled,
+        );
+        not_landed.failure = Some(bot_core::execution::FailureClass::LandedFailed);
+        let inputs = RecoveryInputs {
+            journal: vec![ambiguous.clone()],
+            ledger: vec![not_landed],
+            ..Default::default()
+        };
+        assert_eq!(
+            plan_recovery(&inputs).count("review_unbooked_fill"),
+            0,
+            "a proven failure must not be reconstructed into a holding"
+        );
+
+        // Control: the SAME event with a reconciliation that confirmed the
+        // entry is still reviewed, so the guard above is not a blanket skip.
+        let landed = ledger(
+            "buy-intent",
+            "copy-mint",
+            "tx-buy",
+            "mint-1",
+            ExecutionState::Reconciled,
+        );
+        let inputs = RecoveryInputs {
+            journal: vec![ambiguous],
+            ledger: vec![landed],
+            ..Default::default()
+        };
+        assert_eq!(plan_recovery(&inputs).count("review_unbooked_fill"), 1);
     }
 
     #[test]
@@ -1046,20 +1174,31 @@ mod tests {
     #[test]
     fn entry_fate_classification() {
         assert_eq!(entry_fate(None), EntryFate::Held);
-        assert_eq!(entry_fate(Some(ExecutionState::Confirmed)), EntryFate::Held);
-        assert_eq!(
-            entry_fate(Some(ExecutionState::Reconciled)),
-            EntryFate::Held
+        let confirmed = rec(ExecutionState::Confirmed, None);
+        assert_eq!(entry_fate(Some(&confirmed)), EntryFate::Held);
+        let reconciled_ok = rec(ExecutionState::Reconciled, None);
+        assert_eq!(entry_fate(Some(&reconciled_ok)), EntryFate::Held);
+        let failed = rec(ExecutionState::Failed, None);
+        assert_eq!(entry_fate(Some(&failed)), EntryFate::Failed);
+        let expired = rec(ExecutionState::Expired, None);
+        assert_eq!(entry_fate(Some(&expired)), EntryFate::Failed);
+        let submitted = rec(ExecutionState::Submitted, None);
+        assert_eq!(entry_fate(Some(&submitted)), EntryFate::Unknown);
+        let created = rec(ExecutionState::Created, None);
+        assert_eq!(entry_fate(Some(&created)), EntryFate::Unknown);
+    }
+
+    /// Same rule as the sniper, same reason: a reconciliation that recorded a
+    /// failure proves the entry never landed, so recovery must plan a cleanup
+    /// instead of treating the position as a holding.
+    #[test]
+    fn a_reconciliation_that_recorded_a_failure_is_not_a_holding() {
+        let r = rec(
+            ExecutionState::Reconciled,
+            Some(bot_core::execution::FailureClass::Rejected),
         );
-        assert_eq!(entry_fate(Some(ExecutionState::Failed)), EntryFate::Failed);
-        assert_eq!(entry_fate(Some(ExecutionState::Expired)), EntryFate::Failed);
-        assert_eq!(
-            entry_fate(Some(ExecutionState::Submitted)),
-            EntryFate::Unknown
-        );
-        assert_eq!(
-            entry_fate(Some(ExecutionState::Created)),
-            EntryFate::Unknown
-        );
+        assert_eq!(entry_fate(Some(&r)), EntryFate::Failed);
+        assert!(r.provably_not_landed());
+        assert!(!r.landed());
     }
 }

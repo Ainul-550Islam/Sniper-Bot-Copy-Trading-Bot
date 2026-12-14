@@ -40,16 +40,32 @@ impl Shutdown {
 
     /// Request shutdown. Idempotent: the FIRST reason wins and later signals
     /// only wake stragglers.
+    ///
+    /// Ordering is a safety property, not a nicety: the reason is recorded
+    /// BEFORE `signalled` flips and BEFORE any waiter is woken. A module that
+    /// observes `is_signalled()` and then reads `reason()` (to journal why it
+    /// stopped, or to decide whether in-flight work may still be landed) must
+    /// never see `true` with an empty reason. The mutex — not the atomic — is
+    /// therefore the authority on "who was first".
     pub fn signal(&self, reason: impl Into<String>) {
         let reason = reason.into();
-        let first = !self.signalled.swap(true, Ordering::SeqCst);
+        let first = {
+            let mut guard = self.reason.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.is_some() {
+                false
+            } else {
+                *guard = Some(reason.clone());
+                true
+            }
+        };
         if first {
             info!(%reason, "shutdown requested");
-            if let Ok(mut guard) = self.reason.lock() {
-                *guard = Some(reason);
-            }
-            let _ = self.tx.send(true);
+            // Publish the flag only after the reason is readable.
+            self.signalled.store(true, Ordering::SeqCst);
         }
+        // Wake stragglers on every signal. `watch` retains the value, so a
+        // late subscriber still sees `true` immediately.
+        let _ = self.tx.send(true);
     }
 
     pub fn is_signalled(&self) -> bool {
@@ -58,7 +74,10 @@ impl Shutdown {
 
     /// The first recorded shutdown reason, if any.
     pub fn reason(&self) -> Option<String> {
-        self.reason.lock().ok().and_then(|g| g.clone())
+        self.reason
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Resolve when shutdown has been requested (returns immediately if it
@@ -183,6 +202,87 @@ mod tests {
         // wait() returns immediately once signalled.
         s.wait().await;
         assert_eq!(s.reason().as_deref(), Some("first"));
+    }
+
+    /// The reason must be readable at the INSTANT the flag becomes visible.
+    /// Many observers race the signaller from other threads; none may see
+    /// `is_signalled() == true` with `reason() == None`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn reason_is_visible_before_the_flag_every_time() {
+        for round in 0..64 {
+            let s = Shutdown::new();
+            let barrier = Arc::new(std::sync::Barrier::new(5));
+            let mut observers = Vec::new();
+            for _ in 0..4 {
+                let s2 = s.clone();
+                let b = barrier.clone();
+                observers.push(tokio::task::spawn_blocking(move || {
+                    b.wait();
+                    // Spin until the flag is observed, then IMMEDIATELY read
+                    // the reason. A gap between the two is the defect.
+                    while !s2.is_signalled() {
+                        std::hint::spin_loop();
+                    }
+                    s2.reason()
+                }));
+            }
+            let signaller = {
+                let s2 = s.clone();
+                let b = barrier.clone();
+                tokio::task::spawn_blocking(move || {
+                    b.wait();
+                    s2.signal(format!("round-{round}"));
+                })
+            };
+            signaller.await.unwrap();
+            for o in observers {
+                assert_eq!(
+                    o.await.unwrap().as_deref(),
+                    Some(format!("round-{round}").as_str()),
+                    "a waiter observed the shutdown flag before the reason was recorded"
+                );
+            }
+        }
+    }
+
+    /// A woken waiter must also be able to read the reason: `wait()` resolves
+    /// only after the reason is stored.
+    #[tokio::test]
+    async fn waiters_never_wake_without_a_reason() {
+        let s = Shutdown::new();
+        let mut handles = Vec::new();
+        for _ in 0..16 {
+            let s2 = s.clone();
+            handles.push(tokio::spawn(async move {
+                s2.wait().await;
+                s2.reason()
+            }));
+        }
+        tokio::task::yield_now().await;
+        s.signal("drain");
+        for h in handles {
+            assert_eq!(h.await.unwrap().as_deref(), Some("drain"));
+        }
+    }
+
+    /// A poisoned reason mutex must not silently erase the shutdown reason:
+    /// the coordinator recovers the guard instead of dropping the value.
+    #[test]
+    fn poisoned_reason_lock_still_reports_the_reason() {
+        let s = Shutdown::new();
+        s.signal("operator stop");
+        // Poison the mutex from a panicking thread while holding the guard.
+        let guard_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _g = s.reason.lock().unwrap();
+            panic!("poison the reason lock");
+        }));
+        assert!(guard_result.is_err());
+        assert!(s.reason.lock().is_err(), "lock should now be poisoned");
+        assert_eq!(s.reason().as_deref(), Some("operator stop"));
+        assert!(s.is_signalled());
+        // A later signal is still idempotent and does not lose the first reason.
+        s.signal("second");
+        assert_eq!(s.reason().as_deref(), Some("operator stop"));
     }
 
     #[tokio::test]

@@ -235,6 +235,15 @@ impl HttpJsonProvider {
             parse,
         })
     }
+
+    /// Replace the HTTP client — the factory (`super::providers`) builds one
+    /// with the configured timeout and the provider's auth headers. The
+    /// parser stays injected; only the transport changes.
+    #[must_use]
+    pub fn with_client(mut self, http: reqwest::Client) -> Self {
+        self.http = http;
+        self
+    }
 }
 
 #[async_trait]

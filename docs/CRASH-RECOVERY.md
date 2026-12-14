@@ -131,7 +131,7 @@ owns before treating anything as settled:
 |---|---|---|
 | orders | `ha_recovery_records` + OMS + execution ledger | one action per unfinished order |
 | fills → ledger | TASK 5 accounting reconciliation (`orders → fills → ledger → positions`) | `missing_ledger_entry`, `duplicate_ledger_entry`, `orphan_accounting_event`, `unresolved_financial_event` |
-| positions | module positions vs the aggregated book | `position_mismatch`, `quantity_mismatch` |
+| positions | module positions vs the aggregated book | `position_mismatch`, `quantity_mismatch`, `offsetting_mismatch` (two per-position errors cancelling inside one scope) |
 | risk state | rebuilt from `ledger_events` (realized series, peak, exposure) | drawdown / daily-loss gating restored before the first decision |
 | cursors | `ha_cursors` + `ha_feed_gaps` | resume position, unresolved gaps |
 

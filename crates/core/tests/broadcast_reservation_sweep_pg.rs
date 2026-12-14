@@ -21,7 +21,7 @@ use bot_core::db::repo::{BroadcastAmbiguity, BroadcastReservationRepo, IntentRec
 use bot_core::db::Database;
 
 fn url() -> String {
-    std::env::var("POSTGRES_URL").expect("POSTGRES_URL required for this ignored test")
+    std::env::var("POSTGRES_URL").expect("POSTGRES_URL required for this env-gated test")
 }
 
 async fn setup() -> Arc<Database> {

@@ -490,6 +490,19 @@ impl TenantSniperExecutor {
         self
     }
 
+    /// Attach the tenant's immutable fee-projection journal (batch 36): the
+    /// entry direct-curve seam records the acting tenant's assessed fee under
+    /// its own organization, tied to the intent-time policy. Without it the
+    /// engine records no projection; operator mode is unchanged.
+    #[must_use]
+    pub fn with_fee_projection(
+        mut self,
+        projection: Arc<dyn crate::platform_fee::SniperFeeProjection>,
+    ) -> Self {
+        self.sniper = self.sniper.with_fee_projection(projection);
+        self
+    }
+
     /// Attach a wallet pool: new buys are spread across the pool members
     /// (round-robin or weighted, per migration 0050) instead of always
     /// using the single bound funding wallet.
@@ -655,7 +668,7 @@ impl TenantSniperExecutor {
         } else if outcome
             .rejection
             .as_ref()
-            .map(|r| r.detail.contains("tenant broadcast denied"))
+            .map(|r| solana_kit::tenant_broadcast_guard::is_tenant_broadcast_denial(&r.detail))
             .unwrap_or(false)
         {
             self.state.note_guard_denied();
@@ -663,6 +676,17 @@ impl TenantSniperExecutor {
             self.state.note_rejected();
         }
         outcome
+    }
+
+    /// Drive ONE protective-exit sweep for this tenant (batch 37): marks the
+    /// open sniper positions, fires the risk exit rules and sells through the
+    /// same tenant-scoped seams the background sweeper uses. The inner sniper
+    /// already carries the tenant broadcast guard, position sink and fee
+    /// projection sink the factory bound, so the exit is tenant-scoped end to
+    /// end (position persistence + fee projection included). The runtime drives
+    /// this on its exit cadence; tests drive it directly.
+    pub async fn sweep_once(&mut self) -> BotResult<()> {
+        self.sniper.sweep_once().await
     }
 
     /// Submit an already-built request under this tenant (the request is

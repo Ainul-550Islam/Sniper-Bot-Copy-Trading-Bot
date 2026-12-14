@@ -47,13 +47,17 @@ use bot_core::state::Shared;
 use bot_core::tenant::OrganizationId;
 use bot_core::trading_repository::copy::events::TenantCopyEventRepo;
 use bot_core::trading_repository::copy::model::TenantCopyEvent;
+use bot_core::trading_repository::copy::{TenantCopyPolicy, TenantCopyPolicyStore};
 use bot_core::trading_repository::executions::write::TenantExecutionWrite;
 use bot_core::trading_repository::polymarket::model::{
     TenantPolyFill, TenantPolyOrder, TenantPolySignal,
 };
 use bot_core::trading_repository::polymarket::read::TenantPolyRead;
 use bot_core::trading_repository::polymarket::write::TenantPolyWrite;
-use bot_core::trading_repository::positions::{TenantPosition, TenantPositionWrite};
+use bot_core::trading_repository::positions::model::TenantTrade;
+use bot_core::trading_repository::positions::{
+    TenantPosition, TenantPositionWrite, TenantTradeRepo,
+};
 use bot_core::trading_repository::write_scope::TenantWriteScope;
 use chrono::{DateTime, Utc};
 use solana_kit::rpc::Rpc;
@@ -275,6 +279,17 @@ impl TenantModuleFactory {
             self.liveness(),
         )
         .await?;
+        // Bind the tenant's immutable fee projection journal (batch 36): the
+        // entry direct-curve seam records the acting tenant's assessed fee
+        // under its own organization, tied to the intent-time policy — exactly
+        // as the copy entry seam (batch 32). Without it the sniper assessed
+        // fees while the tenant's per-surface fee statement stayed empty.
+        let executor = executor.with_fee_projection(Arc::new(
+            crate::module_runtime::tenant_sniper_fee_projection::TenantSniperFeeProjection::new(
+                Arc::clone(&self.db),
+                write.clone(),
+            ),
+        ));
         Ok(
             executor.with_execution_sink(Arc::new(RepoExecutionSink::new(
                 TenantExecutionWrite::new(Arc::clone(&self.db)),
@@ -295,7 +310,20 @@ impl TenantModuleFactory {
         signers: Option<Arc<solana_kit::signer::SignerRegistry>>,
         context: TenantExecutionContext,
     ) -> BotResult<module_copy::tenant_executor::TenantCopyExecutor> {
-        let write = self.write_scope(context.organization_id())?;
+        let organization = context.organization_id();
+        let write = self.write_scope(organization)?;
+        // Cold restart: the operational book is in-process memory, so a real
+        // process restart starts empty even though this tenant's own positions
+        // are durable. Restore them BEFORE the journal/sink are attached, so the
+        // ownership projection can re-seed the mirror signature and the engine
+        // can still resolve a leader exit against the position it holds
+        // (batch 31). A failed read restores nothing and changes no behaviour.
+        crate::module_runtime::tenant_copy_restore::restore_tenant_copy_book(
+            &self.db,
+            &state,
+            organization,
+        )
+        .await;
         let executor = module_copy::tenant_executor::TenantCopyExecutor::new_with_fence(
             state,
             rpc,
@@ -305,9 +333,30 @@ impl TenantModuleFactory {
             self.liveness(),
         )
         .await?;
+        // Bind the tenant's DURABLE journal before the sink. The projection
+        // the sink spawns seeds ownership from `bot.store()`, so the store
+        // must already be the tenant's PostgreSQL journal — not the
+        // in-process default that loses every link on restart (batch 30).
+        let executor = executor.with_copy_store(Arc::new(
+            crate::module_runtime::tenant_copy_store::TenantCopyStore::new(
+                Arc::clone(&self.db),
+                write.clone(),
+            ),
+        ));
+        // Bind the tenant's immutable fee projection journal (batch 32): the
+        // entry direct-curve seam records the acting tenant's assessed fee
+        // under its own organization, tied to the intent-time policy.
+        let executor = executor.with_fee_projection(Arc::new(
+            crate::module_runtime::tenant_copy_fee_projection::TenantCopyFeeProjection::new(
+                Arc::clone(&self.db),
+                write.clone(),
+            ),
+        ));
         Ok(executor.with_copy_sink(Arc::new(RepoCopySink::new(
             TenantCopyEventRepo::new(Arc::clone(&self.db)),
             TenantPositionWrite::new(Arc::clone(&self.db)),
+            TenantTradeRepo::new(Arc::clone(&self.db)),
+            TenantCopyPolicyStore::new(Arc::clone(&self.db)),
             write,
         ))))
     }
@@ -524,10 +573,14 @@ impl module_sniper::tenant_executor::TenantExecutionSink for RepoExecutionSink {
 
 /// Copy-side persistence: every mirror outcome becomes a `copy_events`
 /// row for the tenant that processed it (idempotent on the event id,
-/// so a replayed feed can never double-count).
+/// so a replayed feed can never double-count), every position it opened
+/// becomes a tenant `positions` row, and every FILL it booked becomes a
+/// tenant `trades` row — the acting organization's own accounting history.
 pub struct RepoCopySink {
     events: TenantCopyEventRepo,
     positions: TenantPositionWrite,
+    trades: TenantTradeRepo,
+    policies: TenantCopyPolicyStore,
     write: TenantWriteScope,
 }
 
@@ -536,14 +589,73 @@ impl RepoCopySink {
     pub fn new(
         events: TenantCopyEventRepo,
         positions: TenantPositionWrite,
+        trades: TenantTradeRepo,
+        policies: TenantCopyPolicyStore,
         write: TenantWriteScope,
     ) -> Self {
         RepoCopySink {
             events,
             positions,
+            trades,
+            policies,
             write,
         }
     }
+}
+
+/// Map a core fill into the acting tenant's own accounting row.
+///
+/// The figures are the engine's, unchanged: this is an attribution, not a
+/// re-computation. Non-finite money and out-of-range integers are refused —
+/// a NaN booked into a tenant's history would poison every later PnL read.
+fn tenant_trade_from_core(
+    organization: OrganizationId,
+    trade: &bot_core::models::Trade,
+) -> BotResult<TenantTrade> {
+    if [trade.amount_in, trade.amount_out, trade.price, trade.fee]
+        .iter()
+        .any(|value| !value.is_finite())
+    {
+        return Err(BotError::invalid(
+            "tenant copy fill contains a non-finite accounting value",
+        ));
+    }
+    let slippage_bps = i64::try_from(trade.slippage_bps)
+        .map_err(|_| BotError::invalid("tenant copy fill slippage exceeds i64 range"))?;
+    let latency_ms = trade
+        .latency_ms
+        .map(i64::try_from)
+        .transpose()
+        .map_err(|_| BotError::invalid("tenant copy fill latency exceeds i64 range"))?;
+    let mode = match trade.mode {
+        bot_core::models::ExecutionMode::Paper => "paper",
+        bot_core::models::ExecutionMode::Simulate => "simulate",
+        bot_core::models::ExecutionMode::Live => "live",
+    };
+    Ok(TenantTrade {
+        organization_id: organization,
+        id: trade.id.clone(),
+        ts: trade.ts,
+        source: trade.source.as_str().into(),
+        venue: trade.venue.as_str().into(),
+        mode: mode.into(),
+        side: match trade.side {
+            bot_core::models::PositionSide::Long => "long".into(),
+            bot_core::models::PositionSide::Short => "short".into(),
+        },
+        symbol: trade.symbol.clone(),
+        symbol_display: trade.symbol_display.clone(),
+        amount_in: trade.amount_in,
+        amount_out: trade.amount_out,
+        quote_symbol: trade.quote_symbol.clone(),
+        price: trade.price,
+        fee: trade.fee,
+        slippage_bps,
+        signature: trade.signature.clone(),
+        position_id: trade.position_id.clone(),
+        note: trade.note.clone(),
+        latency_ms,
+    })
 }
 
 #[async_trait]
@@ -596,6 +708,54 @@ impl module_copy::tenant_executor::TenantCopySink for RepoCopySink {
             .await
             .map_err(|e| BotError::db(e.to_string()))?;
         Ok(())
+    }
+
+    async fn record_fill(
+        &self,
+        context: &module_copy::tenant_context::CopyTenantContext,
+        trade: &bot_core::models::Trade,
+    ) -> BotResult<()> {
+        assert_tenant_scope(
+            "tenant copy fill sink",
+            &self.write,
+            context.organization_id(),
+        )?;
+        let rec = tenant_trade_from_core(self.write.organization_id(), trade)?;
+        // The repository is idempotent on the app-assigned trade id and
+        // refuses a row another organization already owns: a replay is a
+        // no-op, a cross-tenant id is a conflict, never an overwrite.
+        self.trades
+            .append(&self.write, &rec)
+            .await
+            .map_err(|e| BotError::db(e.to_string()))
+    }
+
+    async fn record_policy(
+        &self,
+        context: &module_copy::tenant_context::CopyTenantContext,
+        event_id: &str,
+        snapshot: &module_copy::policy_snapshot::CopyPolicySnapshot,
+    ) -> BotResult<()> {
+        assert_tenant_scope(
+            "tenant copy policy sink",
+            &self.write,
+            context.organization_id(),
+        )?;
+        let rec = TenantCopyPolicy {
+            organization_id: self.write.organization_id(),
+            event_id: event_id.to_string(),
+            policy_id: snapshot.policy_id.clone(),
+            leader: snapshot.leader.clone(),
+            mode: snapshot.mode,
+            policy: snapshot.policy.clone(),
+        };
+        // Inserted and IdenticalReplay are both success; a CHANGED policy for
+        // an already-frozen event is a conflict the executor must surface.
+        self.policies
+            .freeze(&self.write, &rec)
+            .await
+            .map(|_| ())
+            .map_err(|e| BotError::db(e.to_string()))
     }
 
     async fn record_position(
@@ -920,6 +1080,59 @@ mod tests {
 
         position.cost_basis = f64::NAN;
         assert!(tenant_position_from_core(org, &position).is_err());
+    }
+
+    /// The tenant's accounting row is an ATTRIBUTION of the engine's fill:
+    /// same figures, acting organization, and no non-finite money (batch 27).
+    #[test]
+    fn tenant_fill_projection_preserves_the_engines_figures_and_rejects_non_finite_money() {
+        let org = OrganizationId::new();
+        let mut trade = bot_core::models::Trade {
+            id: "t-1".into(),
+            ts: Utc::now(),
+            source: bot_core::models::TradeSource::Copy,
+            venue: bot_core::models::Venue::Jupiter,
+            mode: bot_core::models::ExecutionMode::Simulate,
+            side: bot_core::models::PositionSide::Short,
+            symbol: "mint-1".into(),
+            symbol_display: "TOKEN".into(),
+            amount_in: 100.0,
+            amount_out: 1.5,
+            quote_symbol: "SOL".into(),
+            price: 0.015,
+            fee: 0.000_005,
+            slippage_bps: 1_500,
+            signature: Some("sig-1".into()),
+            position_id: Some("position-1".into()),
+            note: Some("copy exit stop_loss".into()),
+            latency_ms: Some(42),
+        };
+        let row = tenant_trade_from_core(org, &trade).expect("valid fill projection");
+        assert_eq!(row.organization_id, org);
+        assert_eq!(row.id, "t-1");
+        assert_eq!(row.source, "copy");
+        assert_eq!(row.venue, "jupiter");
+        assert_eq!(row.mode, "simulate");
+        assert_eq!(row.side, "short");
+        assert_eq!(row.amount_in, 100.0);
+        assert_eq!(row.amount_out, 1.5);
+        assert_eq!(row.price, 0.015);
+        assert_eq!(row.fee, 0.000_005);
+        assert_eq!(row.slippage_bps, 1_500);
+        assert_eq!(row.position_id.as_deref(), Some("position-1"));
+        assert_eq!(row.latency_ms, Some(42));
+
+        // A NaN booked into a tenant's history poisons every later PnL read.
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            trade.price = bad;
+            assert!(
+                tenant_trade_from_core(org, &trade).is_err(),
+                "non-finite price {bad} must be refused"
+            );
+        }
+        trade.price = 0.015;
+        trade.slippage_bps = u64::MAX;
+        assert!(tenant_trade_from_core(org, &trade).is_err());
     }
 
     /// Unwired modules are refused explicitly — never a silent

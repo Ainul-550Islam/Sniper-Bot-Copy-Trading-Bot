@@ -21,6 +21,7 @@ pub mod copy;
 pub mod dataset_store_pg;
 pub mod dca;
 pub mod dca_worker;
+pub mod discovery;
 pub mod executions;
 pub mod integrations;
 pub mod limit_order_ports;
@@ -40,6 +41,8 @@ pub mod sniper;
 pub mod strategies;
 pub mod strategy_runtime;
 pub mod telegram;
+pub mod token_detail;
+pub mod wallet_tracker;
 
 use axum::routing::{get, post, put};
 use axum::Router;
@@ -108,9 +111,32 @@ pub fn routes() -> Router<ApiState> {
             "/api/tenant/telegram/consent/revoke",
             post(telegram::consent_revoke),
         )
+        .route("/api/tenant/copy/discovery", get(discovery::ranked))
+        .route("/api/tenant/copy/discovery/:leader", get(discovery::one))
         .route("/api/tenant/copy/leaders", get(copy::leaders))
         .route("/api/tenant/copy/leaders/:address", get(copy::leader))
         .route("/api/tenant/copy/links", get(copy::open_links))
+        // --- tracked-wallet watch list (batch 20, A114) --------------------
+        .route(
+            "/api/tenant/copy/wallets",
+            get(wallet_tracker::list).post(wallet_tracker::create),
+        )
+        .route(
+            "/api/tenant/copy/wallets/:wallet",
+            get(wallet_tracker::get_one)
+                .patch(wallet_tracker::update)
+                .delete(wallet_tracker::disable),
+        )
+        .route(
+            "/api/tenant/copy/wallets/:wallet/activity",
+            get(wallet_tracker::activity),
+        )
+        // --- token detail + persisted candles (batch 20, A113) -------------
+        .route("/api/tenant/tokens/:mint", get(token_detail::detail))
+        .route(
+            "/api/tenant/tokens/:mint/candles",
+            get(token_detail::candles),
+        )
         // --- polymarket ----------------------------------------------------
         .route("/api/tenant/polymarket/orders", get(polymarket::orders))
         .route(

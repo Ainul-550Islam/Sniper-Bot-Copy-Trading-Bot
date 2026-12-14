@@ -52,4 +52,5 @@ http.workspace = true
 bincode.workspace = true
 bs58.workspace = true
 http-body-util.workspace = true
+k256.workspace = true
 redis.workspace = true

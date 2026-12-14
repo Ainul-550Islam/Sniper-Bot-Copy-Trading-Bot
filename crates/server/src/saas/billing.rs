@@ -138,6 +138,15 @@ impl BillingService {
                         Err(e) => Some(Err(e.to_string())),
                     }
                 }
+                // Crypto settlement is NOT a fiat gateway: it has its own
+                // domain and endpoint. Refuse here rather than silently
+                // treating an on-chain checkout as manual.
+                BillingProviderKind::Crypto => {
+                    return Err(BotError::invalid(
+                        "on-chain settlement uses the crypto checkout endpoint \
+                         (/api/saas/crypto/checkout), not the fiat gateway",
+                    ))
+                }
             };
 
         // G/H) Handle provider result
@@ -756,6 +765,7 @@ mod tests {
     // PG integration: durable checkout — UNIQUE (organization_id, idempotency_key), duplicate retrieve, restart durable, cross-tenant isolation, concurrent replicas one record, DB unavailable path
     #[tokio::test]
     async fn checkout_pg_durable_idempotency() {
+        let _live_billing = crate::test_env::PROCESS_ENV.lock().await;
         let Some(url) = std::env::var("POSTGRES_URL")
             .ok()
             .filter(|v| !v.trim().is_empty())

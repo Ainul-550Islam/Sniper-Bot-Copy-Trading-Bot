@@ -30,6 +30,7 @@ pub use decision::{
 };
 pub use engine::{
     quote_asset_for, strategy_label, DecisionContext, GlobalRiskEngine, GlobalRiskReservation,
+    ReservationHeartbeat,
 };
 pub use kill_switch::{KillScope, KillSwitchEvent, KillSwitchState, KillSwitches, SwitchOutcome};
 pub use store::{MemoryRiskStore, RiskEntryReservation, RiskStore};

@@ -21,7 +21,14 @@
 //! * authoritative mirror outcomes are offered to a [`TenantCopySink`] — the
 //!   server-side implementation persists the outcome through the
 //!   tenant-scoped `bot-core` `trading_repository`
-//!   (organization-bound writes only).
+//!   (organization-bound writes only);
+//! * every FILL this executor's own mirrors booked is offered to the same
+//!   sink as the tenant's own accounting row
+//!   ([`TenantCopySink::record_fill`]). The shared engine books a fill once,
+//!   into the deployment-scoped operational book and the deployment
+//!   organization's ledger; without this projection the acting
+//!   organization's trade history stayed EMPTY while its positions carried
+//!   realized PnL, so per-tenant PnL reconstruction had nothing to replay.
 //!
 //! Leader scoping: the tenant's leader list arrives with the tenant's
 //! OWN config snapshot (the server resolves it from the tenant's
@@ -113,6 +120,39 @@ pub trait TenantCopySink: Send + Sync {
         outcome: &CopyOutcome,
     ) -> BotResult<()>;
 
+    /// Persist one booked FILL for the tenant bound in `context`.
+    ///
+    /// This is the tenant's own accounting history (the `trades` row PnL
+    /// reconstruction replays), not the operational book the engine already
+    /// wrote. It is a REQUIRED method: a sink that cannot book fills must
+    /// say so by returning an error, never by silently dropping the
+    /// tenant's accounting.
+    ///
+    /// Implementations MUST fail closed on an organization mismatch with
+    /// their own write scope and MUST be idempotent on `trade.id` — the
+    /// executor offers the same fill again after a restart or a lagged
+    /// event stream.
+    async fn record_fill(
+        &self,
+        context: &CopyTenantContext,
+        trade: &bot_core::models::Trade,
+    ) -> BotResult<()>;
+
+    /// Persist the FROZEN policy for one leader event, BEFORE the pipeline
+    /// decides anything about it.
+    ///
+    /// This is the durable answer to "which policy produced this mirror?".
+    /// Implementations MUST be idempotent for an identical policy and MUST
+    /// refuse (never overwrite) an event already frozen under a different
+    /// one. The executor treats a failure as fatal for the event: no freeze,
+    /// no mirror.
+    async fn record_policy(
+        &self,
+        context: &CopyTenantContext,
+        event_id: &str,
+        snapshot: &crate::policy_snapshot::CopyPolicySnapshot,
+    ) -> BotResult<()>;
+
     /// Persist the current position projection after an entry/exit event.
     async fn record_position(
         &self,
@@ -139,29 +179,247 @@ impl TenantCopySink for NullCopySink {
     ) -> BotResult<()> {
         Ok(())
     }
+
+    async fn record_fill(
+        &self,
+        _context: &CopyTenantContext,
+        _trade: &bot_core::models::Trade,
+    ) -> BotResult<()> {
+        Ok(())
+    }
+
+    async fn record_policy(
+        &self,
+        _context: &CopyTenantContext,
+        _event_id: &str,
+        _snapshot: &crate::policy_snapshot::CopyPolicySnapshot,
+    ) -> BotResult<()> {
+        Ok(())
+    }
 }
 
-fn spawn_position_projection(
+/// The position and fill identities THIS executor owns (gap #22, batch 27).
+///
+/// Neither the core `Position` nor the core `Trade` carries a tenant identity,
+/// and a position-bearing `AppState` may be shared by two tenants' copy
+/// executors. Forwarding every `source == Copy` record to this executor's sink
+/// therefore projected one tenant's book under another tenant's organization:
+/// the sink checks the CONTEXT against its own write scope, which says nothing
+/// about where the record came from.
+///
+/// Ownership is instead asserted from the executor's own mirror outcomes and
+/// its tenant-scoped link journal:
+///
+/// * a POSITION is owned when this executor booked it, or its own link journal
+///   says it did before a restart;
+/// * a FILL is owned when it names an owned position (the exit path) or carries
+///   the signature of this executor's own mirror (the entry path, whose trade
+///   row is booked BEFORE the position exists).
+///
+/// Anything else is never projected — the filter fails closed, so sharing
+/// state can no longer cross-attribute a book.
+/// How many already-booked trade ids are remembered per executor. The engine
+/// publishes a fill twice (once from `record_trade`, once from the mirror) and
+/// a lagged stream replays the book, so the same id is offered repeatedly.
+const MAX_PROJECTED_FILLS: usize = 8192;
+
+/// Bounded FIFO of the trade ids already handed to the sink.
+#[derive(Default)]
+struct ProjectedFills {
+    order: std::collections::VecDeque<String>,
+    seen: std::collections::HashSet<String>,
+}
+
+impl ProjectedFills {
+    fn contains(&self, id: &str) -> bool {
+        self.seen.contains(id)
+    }
+
+    fn insert(&mut self, id: &str) {
+        if self.seen.contains(id) {
+            return;
+        }
+        if self.order.len() == MAX_PROJECTED_FILLS {
+            if let Some(old) = self.order.pop_front() {
+                self.seen.remove(&old);
+            }
+        }
+        self.order.push_back(id.to_string());
+        self.seen.insert(id.to_string());
+    }
+}
+
+#[derive(Default)]
+struct OwnedBook {
+    positions: std::sync::Mutex<std::collections::HashSet<String>>,
+    signatures: std::sync::Mutex<std::collections::HashSet<String>>,
+    projected: std::sync::Mutex<ProjectedFills>,
+}
+
+fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+impl OwnedBook {
+    fn claim_position(&self, position_id: &str) {
+        lock(&self.positions).insert(position_id.to_string());
+    }
+
+    fn owns_position(&self, position_id: &str) -> bool {
+        lock(&self.positions).contains(position_id)
+    }
+
+    fn claim_signature(&self, signature: &str) {
+        lock(&self.signatures).insert(signature.to_string());
+    }
+
+    fn owns_signature(&self, signature: &str) -> bool {
+        lock(&self.signatures).contains(signature)
+    }
+
+    /// May THIS executor book `trade` as its own tenant's accounting row?
+    fn owns_fill(&self, trade: &bot_core::models::Trade) -> bool {
+        if trade.source != bot_core::models::TradeSource::Copy {
+            return false;
+        }
+        if trade
+            .position_id
+            .as_deref()
+            .is_some_and(|id| self.owns_position(id))
+        {
+            return true;
+        }
+        trade
+            .signature
+            .as_deref()
+            .is_some_and(|signature| self.owns_signature(signature))
+    }
+
+    fn already_projected(&self, trade_id: &str) -> bool {
+        lock(&self.projected).contains(trade_id)
+    }
+
+    fn mark_projected(&self, trade_id: &str) {
+        lock(&self.projected).insert(trade_id);
+    }
+}
+
+/// Offer one owned fill to the tenant sink. Returns false when the sink
+/// refused it: the module is stopped rather than left trading with an
+/// incomplete tenant book. A failed fill is NOT marked projected, so a
+/// restart (or a later reconcile pass in a fresh process) offers it again.
+async fn project_fill(
+    state: &Shared,
+    context: &CopyTenantContext,
+    sink: &Arc<dyn TenantCopySink>,
+    book: &OwnedBook,
+    trade: &bot_core::models::Trade,
+) -> bool {
+    if book.already_projected(&trade.id) {
+        return true;
+    }
+    match sink.record_fill(context, trade).await {
+        Ok(()) => {
+            book.mark_projected(&trade.id);
+            true
+        }
+        Err(error) => {
+            tracing::error!(trade = %trade.id, %error, "tenant copy fill accounting failed");
+            state
+                .record_error(
+                    bot_core::models::BotModule::Copy,
+                    &format!("tenant fill accounting: {error}"),
+                )
+                .await;
+            state
+                .set_running(bot_core::models::BotModule::Copy, false, true)
+                .await;
+            false
+        }
+    }
+}
+
+/// Re-offer every owned, not-yet-booked fill in the shared operational book.
+///
+/// This is the reconcile pass: it runs when the sink is attached, when the
+/// event stream lags, and after each of this executor's own mirrors (the entry
+/// fill is published BEFORE the mirror returns, so the pump alone would see it
+/// before ownership is claimed and drop it). Returns the number of fills the
+/// sink refused.
+async fn project_owned_fills(
+    state: &Shared,
+    context: &CopyTenantContext,
+    sink: &Arc<dyn TenantCopySink>,
+    book: &OwnedBook,
+) -> usize {
+    let window = state
+        .config_snapshot()
+        .await
+        .storage
+        .max_trades_in_memory
+        .max(64);
+    let mut recent = state.trades(window).await;
+    // Chronological: an entry is booked before the exit that references it.
+    recent.reverse();
+    let mut refused = 0;
+    for trade in recent {
+        if book.owns_fill(&trade) && !project_fill(state, context, sink, book, &trade).await {
+            refused += 1;
+        }
+    }
+    refused
+}
+
+fn spawn_tenant_projection(
     state: Shared,
     context: CopyTenantContext,
     sink: Arc<dyn TenantCopySink>,
+    book: Arc<OwnedBook>,
+    store: Arc<dyn crate::recovery::CopyStore>,
 ) -> tokio::task::JoinHandle<()> {
     let mut events = state.events.subscribe();
     tokio::spawn(async move {
-        persist_copy_positions(&state, &context, &sink).await;
+        // Seed ownership from the TENANT-SCOPED link journal so a restart can
+        // still re-project the positions this bot opened before it stopped.
+        // An unreadable journal seeds nothing: the projection then waits for
+        // this process's own outcomes rather than guessing at ownership.
+        if let Some(links) = store.open_links().await {
+            for link in links {
+                book.claim_position(&link.position_id);
+                // An ENTRY fill is booked before the position exists, so its
+                // trade row carries `position_id: None` and is owned only by the
+                // mirror signature. Claiming the position alone would let a
+                // restart re-project exits but silently drop this executor's own
+                // entry fills — the ones most likely to be in flight when the
+                // process stopped. Re-seed the mirror signature from the position
+                // book so the reconcile pass can re-attribute them. (The link's
+                // own `entry_signature` is the LEADER's signature, not ours, so it
+                // cannot serve here.) A position absent from the book seeds no
+                // signature: the projection then waits for this process's own
+                // outcomes rather than guessing.
+                if let Some(position) = state.position(&link.position_id).await {
+                    if let Some(signature) = position
+                        .entry_signature
+                        .as_deref()
+                        .filter(|signature| !signature.is_empty())
+                    {
+                        book.claim_signature(signature);
+                    }
+                }
+            }
+        }
+        persist_copy_positions(&state, &context, &sink, &book).await;
+        project_owned_fills(&state, &context, &sink, &book).await;
         loop {
             match events.recv().await {
-                Ok(event) => {
-                    let position = match event.as_ref() {
-                        bot_core::events::AppEvent::PositionUpdate { position, .. }
-                        | bot_core::events::AppEvent::PositionClosed { position, .. }
-                            if position.source == bot_core::models::TradeSource::Copy =>
-                        {
-                            Some(position)
-                        }
-                        _ => None,
-                    };
-                    if let Some(position) = position {
+                Ok(event) => match event.as_ref() {
+                    bot_core::events::AppEvent::PositionUpdate { position, .. }
+                    | bot_core::events::AppEvent::PositionClosed { position, .. }
+                        if position.source == bot_core::models::TradeSource::Copy
+                            && book.owns_position(&position.id) =>
+                    {
                         if let Err(error) = sink.record_position(&context, position).await {
                             tracing::error!(position = %position.id, %error, "tenant copy position projection failed");
                             state
@@ -175,9 +433,14 @@ fn spawn_position_projection(
                                 .await;
                         }
                     }
-                }
+                    bot_core::events::AppEvent::Fill { trade, .. } if book.owns_fill(trade) => {
+                        project_fill(&state, &context, &sink, &book, trade).await;
+                    }
+                    _ => {}
+                },
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                    persist_copy_positions(&state, &context, &sink).await;
+                    persist_copy_positions(&state, &context, &sink, &book).await;
+                    project_owned_fills(&state, &context, &sink, &book).await;
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
@@ -189,9 +452,12 @@ async fn persist_copy_positions(
     state: &Shared,
     context: &CopyTenantContext,
     sink: &Arc<dyn TenantCopySink>,
+    book: &OwnedBook,
 ) {
     for position in state.all_positions().await {
-        if position.source == bot_core::models::TradeSource::Copy {
+        if position.source == bot_core::models::TradeSource::Copy
+            && book.owns_position(&position.id)
+        {
             if let Err(error) = sink.record_position(context, &position).await {
                 tracing::error!(position = %position.id, %error, "tenant copy position projection failed during reconciliation");
                 state
@@ -217,6 +483,9 @@ pub struct TenantCopyExecutor {
     state: TenantCopyState,
     sink: Arc<dyn TenantCopySink>,
     position_pump: Option<tokio::task::JoinHandle<()>>,
+    /// Positions and fills this executor owns; the projection may only
+    /// forward these.
+    book: Arc<OwnedBook>,
 }
 
 impl TenantCopyExecutor {
@@ -284,6 +553,7 @@ impl TenantCopyExecutor {
             state: TenantCopyState::new(),
             sink: Arc::new(NullCopySink),
             position_pump: None,
+            book: Arc::new(OwnedBook::default()),
         })
     }
 
@@ -293,12 +563,37 @@ impl TenantCopyExecutor {
         if let Some(task) = self.position_pump.take() {
             task.abort();
         }
-        self.position_pump = Some(spawn_position_projection(
+        self.position_pump = Some(spawn_tenant_projection(
             self.bot.state.clone(),
             self.context.clone(),
             Arc::clone(&sink),
+            Arc::clone(&self.book),
+            self.bot.store(),
         ));
         self.sink = sink;
+        self
+    }
+
+    /// Attach the TENANT-SCOPED mirror journal.
+    ///
+    /// The link journal is what proves which positions this executor opened,
+    /// so it must be the tenant's own store: a shared journal would make
+    /// ownership (and therefore the position projection) shared again.
+    #[must_use]
+    pub fn with_copy_store(mut self, store: Arc<dyn crate::recovery::CopyStore>) -> Self {
+        self.bot.set_copy_store(store);
+        self
+    }
+
+    /// Attach the tenant's immutable fee-projection sink (batch 32). The entry
+    /// direct-curve seam records the acting tenant's fee projection through it;
+    /// without it no projection is journaled.
+    #[must_use]
+    pub fn with_fee_projection(
+        mut self,
+        projection: Arc<dyn crate::platform_fee::CopyFeeProjection>,
+    ) -> Self {
+        self.bot.set_fee_projection(projection);
         self
     }
 
@@ -363,6 +658,65 @@ impl TenantCopyExecutor {
             .await
     }
 
+    /// Capture and persist the policy in force for this event, BEFORE the
+    /// pipeline runs. Returns the rejection the event must terminate with
+    /// when the freeze could not be persisted (fail closed), or `None` when
+    /// the artifact is durable — or when the leader is not followed, in which
+    /// case there is no mirror policy to freeze and the pipeline itself
+    /// refuses the event as `LEADER_UNKNOWN`.
+    async fn freeze_policy(&self, event: &LeaderTradeEvent, cfg: &Config) -> Option<Rejection> {
+        let snapshot = crate::policy_snapshot::CopyPolicySnapshot::capture(cfg, &event.leader)?;
+        match self
+            .sink
+            .record_policy(&self.context, &event.event_id, &snapshot)
+            .await
+        {
+            Ok(()) => None,
+            Err(error) => {
+                let detail = format!("tenant copy policy freeze failed: {error}");
+                self.bot
+                    .state()
+                    .record_error(bot_core::models::BotModule::Copy, &detail)
+                    .await;
+                tracing::error!(
+                    event = %event.event_id,
+                    policy = %snapshot.policy_id,
+                    %error,
+                    "tenant copy policy freeze failed; the mirror will not run"
+                );
+                Some(Rejection::new(
+                    RejectReason::PolicyUnavailable,
+                    CopyStage::PolicyPassed,
+                    detail,
+                ))
+            }
+        }
+    }
+
+    /// Surface a tenant accounting failure: record it, stop the module and
+    /// merge the detail into the event's terminal outcome. Money that already
+    /// moved is never undone — but a tenant whose own book is incomplete must
+    /// not keep trading as if its accounting were whole.
+    async fn fail_accounting(&self, outcome: &mut CopyOutcome, detail: String) {
+        self.bot
+            .state()
+            .record_error(bot_core::models::BotModule::Copy, &detail)
+            .await;
+        self.bot
+            .state()
+            .set_running(bot_core::models::BotModule::Copy, false, true)
+            .await;
+        if let Some(rejection) = outcome.rejection.as_mut() {
+            rejection.detail = format!("{}; {detail}", rejection.detail);
+        } else {
+            outcome.rejection = Some(Rejection::new(
+                RejectReason::ExecutionFailed,
+                outcome.stage,
+                detail,
+            ));
+        }
+    }
+
     /// Re-verify against a runtime identity supplied by the caller. This
     /// helper does not fetch the current runtime or run automatically.
     pub fn verify_runtime(
@@ -411,6 +765,16 @@ impl TenantCopyExecutor {
                 ),
                 0,
             )
+        } else if let Some(rejection) = self.freeze_policy(&event, cfg).await {
+            // No frozen policy, no decision. The artifact is what makes this
+            // mirror explainable afterwards; a refusal here happens BEFORE
+            // the pipeline can size, build or broadcast anything.
+            // The event was NOT mirrored: release the LOCAL sighting so a
+            // retry can ask again (the freeze is idempotent). A shared dedup
+            // mark is never released.
+            self.state.forget_sighting(&dedup_key);
+            self.state.on_rejected();
+            CopyOutcome::rejected(&event.event_id, rejection, 0)
         } else {
             let outcome = self.bot.process_event(&event, cfg).await;
             if outcome.rejection.as_ref().map(|r| r.reason) == Some(RejectReason::DedupUnavailable)
@@ -427,7 +791,7 @@ impl TenantCopyExecutor {
             } else if outcome
                 .rejection
                 .as_ref()
-                .map(|r| r.detail.contains("tenant broadcast denied"))
+                .map(|r| solana_kit::tenant_broadcast_guard::is_tenant_broadcast_denial(&r.detail))
                 .unwrap_or(false)
             {
                 self.state.on_guard_denied();
@@ -436,7 +800,15 @@ impl TenantCopyExecutor {
             }
             outcome
         };
+        // This mirror's broadcast signature is its fill identity: the entry
+        // trade row is booked BEFORE the position exists, so ownership of the
+        // fill cannot be derived from the position alone.
+        if let Some(signature) = outcome.signature.as_deref() {
+            self.book.claim_signature(signature);
+        }
         if let Some(position_id) = outcome.position_id.as_deref() {
+            // This executor opened it: the projection pump may forward it.
+            self.book.claim_position(position_id);
             let persisted = match self.bot.state().position(position_id).await {
                 Some(position) => self.sink.record_position(&self.context, &position).await,
                 None => Err(BotError::invalid(
@@ -465,6 +837,47 @@ impl TenantCopyExecutor {
                         detail,
                     ));
                 }
+            }
+        }
+        // Tenant accounting. The shared engine books the fill once, in the
+        // deployment-scoped operational book; the acting organization's own
+        // trade history is a separate row this executor owes its sink. The
+        // entry fill was published before this mirror returned, so the pump
+        // could not have owned it yet — this pass is what books it.
+        // Only a terminal fill stage can have booked a row. Scanning the
+        // shared trade window for every refused or duplicate leader event
+        // would clone the whole book on the hot path for nothing; the pump's
+        // startup and lag passes are what re-offer older fills.
+        let refused = if matches!(outcome.stage, CopyStage::Filled | CopyStage::ExitMirrored) {
+            project_owned_fills(self.bot.state(), &self.context, &self.sink, &self.book).await
+        } else {
+            0
+        };
+        if refused > 0 {
+            self.fail_accounting(
+                &mut outcome,
+                format!("tenant fill accounting refused {refused} fill(s)"),
+            )
+            .await;
+        } else if outcome.stage == CopyStage::Filled {
+            // A booked entry MUST have a trade row. If the shared book no
+            // longer holds it, the tenant's accounting cannot be completed:
+            // say so instead of reporting a clean fill.
+            let window = cfg.storage.max_trades_in_memory.max(64);
+            let signature = outcome.signature.clone();
+            let booked = match signature.as_deref() {
+                Some(signature) => self.bot.state().trades(window).await.iter().any(|trade| {
+                    trade.source == bot_core::models::TradeSource::Copy
+                        && trade.signature.as_deref() == Some(signature)
+                }),
+                None => false,
+            };
+            if !booked {
+                self.fail_accounting(
+                    &mut outcome,
+                    "tenant copy fill is absent from the shared trade book".to_string(),
+                )
+                .await;
             }
         }
         // Persist the outcome after the risk projection so a failed position
@@ -618,6 +1031,23 @@ mod tests {
             Ok(())
         }
 
+        async fn record_fill(
+            &self,
+            _: &CopyTenantContext,
+            _: &bot_core::models::Trade,
+        ) -> BotResult<()> {
+            Ok(())
+        }
+
+        async fn record_policy(
+            &self,
+            _: &CopyTenantContext,
+            _: &str,
+            _: &crate::policy_snapshot::CopyPolicySnapshot,
+        ) -> BotResult<()> {
+            Ok(())
+        }
+
         async fn record_position(
             &self,
             _: &CopyTenantContext,
@@ -641,7 +1071,15 @@ mod tests {
             count: std::sync::atomic::AtomicUsize::new(0),
             changed: tokio::sync::Notify::new(),
         });
-        let task = spawn_position_projection(state.clone(), context, sink.clone());
+        let book = Arc::new(OwnedBook::default());
+        book.claim_position("copy-projection-test");
+        let task = spawn_tenant_projection(
+            state.clone(),
+            context,
+            sink.clone(),
+            book,
+            Arc::new(crate::recovery::MemoryCopyStore::default()),
+        );
         let position = bot_core::models::Position::new(
             "copy-projection-test".into(),
             bot_core::models::TradeSource::Copy,

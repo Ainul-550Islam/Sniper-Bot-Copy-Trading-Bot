@@ -471,9 +471,7 @@ mod tests {
 
     #[test]
     fn client_debug_never_contains_token() {
-        let _lock = crate::custody::test_support::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _env = crate::test_env::PROCESS_ENV.blocking_lock();
         std::env::set_var("VAULT_ADDR", "https://vault.internal:8200");
         std::env::set_var("VAULT_TOKEN", "hvs.debug.leak.check");
         std::env::set_var("VAULT_TRANSIT_KEY", "k1");
@@ -489,9 +487,7 @@ mod tests {
 
     #[tokio::test]
     async fn signing_against_an_unreachable_vault_fails_closed() {
-        let _lock = crate::custody::test_support::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _env = crate::test_env::PROCESS_ENV.lock().await;
         // Port 1 on localhost is not a Vault: connection refused or reset.
         std::env::set_var("VAULT_ADDR", "http://127.0.0.1:1");
         std::env::set_var("VAULT_TOKEN", "hvs.unreachable.test");
@@ -499,7 +495,6 @@ mod tests {
         let (config, state) = VaultConfig::from_env();
         assert!(state.sign_ready());
         let client = VaultClient::new(&config);
-        drop(_lock); // release the env lock before awaiting
         let err = client
             .sign_ed25519("k1", b"message")
             .await
@@ -514,14 +509,11 @@ mod tests {
 
     #[tokio::test]
     async fn missing_token_refuses_before_any_request() {
-        let _lock = crate::custody::test_support::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _env = crate::test_env::PROCESS_ENV.lock().await;
         std::env::set_var("VAULT_ADDR", "https://vault.internal:8200");
         std::env::remove_var("VAULT_TOKEN");
         let (config, _state) = VaultConfig::from_env();
         let client = VaultClient::new(&config);
-        drop(_lock); // release the env lock before awaiting
         let err = client
             .sign_ed25519("k1", b"message")
             .await
@@ -532,14 +524,11 @@ mod tests {
 
     #[tokio::test]
     async fn empty_key_name_refuses_rather_than_listing_keys() {
-        let _lock = crate::custody::test_support::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _env = crate::test_env::PROCESS_ENV.lock().await;
         std::env::set_var("VAULT_ADDR", "https://vault.internal:8200");
         std::env::set_var("VAULT_TOKEN", "hvs.test");
         let (config, _state) = VaultConfig::from_env();
         let client = VaultClient::new(&config);
-        drop(_lock); // release the env lock before awaiting
         let err = client
             .transit_key("")
             .await

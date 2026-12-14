@@ -63,7 +63,26 @@
     "launch_dataset_id": "",
     "launch_dataset_chunk_max_records": 1000,
     "launch_dataset_chunk_max_bytes": 4194304,
-    "launch_dataset_channel_capacity": 1024
+    "launch_dataset_channel_capacity": 1024,
+    "migration": {
+      "enabled": false,
+      "poll_interval_ms": 500,
+      "final_stretch_pct": 90,
+      "pool_watch_secs": 120,
+      "per_mint_cooldown_secs": 60,
+      "act_on_migration": false
+    },
+    "social": {
+      "enabled": false,
+      "sources": [],
+      "max_post_age_secs": 120,
+      "require_all_gates": true
+    },
+    "risk_intel": {
+      "providers": [],
+      "fail_closed": true,
+      "verdict_ttl_secs": 60
+    }
   },
   "risk": {
     "kill_switch": false,

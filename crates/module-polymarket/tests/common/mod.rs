@@ -119,6 +119,9 @@ pub struct VenueScript {
     /// When true, `GET /v2/trades` answers HTTP 500 — a failed feed, which must
     /// surface as an error and never as "no trades".
     pub leader_trades_fail: bool,
+    /// Artificial delay before `POST /order` answers, modelling a slow CLOB.
+    /// The entry holds its risk reservation across this wait.
+    pub post_delay_ms: u64,
 }
 
 #[derive(Clone)]
@@ -443,6 +446,10 @@ pub async fn mock_venue() -> MockVenue {
     ) -> axum::response::Response {
         let text = String::from_utf8_lossy(&body).to_string();
         capture(&st, &method, &uri, &headers, &text);
+        let delay = st.lock().unwrap().post_delay_ms;
+        if delay > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+        }
         let behaviour = st.lock().unwrap().post.clone();
         match behaviour.unwrap_or(PostBehaviour::Accept {
             status: "live".into(),

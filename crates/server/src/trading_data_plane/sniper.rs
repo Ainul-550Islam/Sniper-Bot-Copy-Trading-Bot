@@ -15,7 +15,9 @@ use bot_core::models::BotModule;
 
 use super::authorization_chain::{guard, guard_manage, TradingModuleFamily};
 use super::config_store::{read_module, write_module};
-use super::module_controls::{apply_control, feature_key_for, status_payload, ControlAction};
+use super::module_controls::{
+    apply_control_with_token, feature_key_for, idempotency_token, status_payload, ControlAction,
+};
 use crate::api::ApiState;
 
 fn error_response(status: StatusCode, error: &'static str, detail: impl Into<String>) -> Response {
@@ -211,7 +213,10 @@ pub async fn controls(
         Ok(value) => value,
         Err(response) => return response,
     };
-    apply_control(&state, &auth, BotModule::Sniper, action).await
+    // A111: a retry of the same intent must not become a second operator
+    // action. The token travels in the Idempotency-Key header or the body.
+    let token = idempotency_token(&headers, &body);
+    apply_control_with_token(&state, &auth, BotModule::Sniper, action, token.as_deref()).await
 }
 
 /// `GET /api/tenant/sniper/config`

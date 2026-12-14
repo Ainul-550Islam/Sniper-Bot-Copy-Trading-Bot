@@ -36,6 +36,8 @@ pub mod billing_view;
 pub mod billing_webhook;
 pub mod checkout;
 pub mod commercial_state;
+pub mod crypto_billing;
+pub mod crypto_credit;
 pub mod custody;
 pub mod custody_health;
 pub mod custody_rotation;
@@ -52,6 +54,7 @@ pub mod openapi;
 pub mod organizations;
 pub mod password_reset;
 pub mod payment_webhooks;
+pub mod platform_revenue;
 pub mod portfolio;
 pub mod postgres;
 pub mod pricing;
@@ -153,6 +156,7 @@ pub fn routes() -> Router<ApiState> {
         // --- BATCH: billing, checkout, invoices, custody, lifecycle -----
         .merge(checkout::routes())
         .merge(invoices::routes())
+        .merge(crypto_billing::routes())
         .merge(payment_webhooks::routes())
         .merge(custody::routes())
         .merge(tenant_lifecycle::routes())
@@ -160,6 +164,7 @@ pub fn routes() -> Router<ApiState> {
         .merge(billing_reconciliation::routes())
         .merge(custody_health::routes())
         .merge(audit_export::routes())
+        .merge(platform_revenue::routes())
         .merge(data_lifecycle::routes())
         // --- BATCH 3: commercial, readiness, usage, rotation ---
         .merge(billing_status::routes())

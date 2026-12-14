@@ -11,7 +11,8 @@ use sniper_suite::ops::provider_contract::ProviderStatus;
 
 #[test]
 fn live_custody_requires_explicit_opt_in() {
-    // LIVE_EXTERNAL — #[ignore] so ordinary cargo test skips
+    // LIVE_EXTERNAL — NOT `#[ignore]`d: the refusal contract runs on every
+    // ordinary `cargo test`. The live leg needs LIVE_CUSTODY=1 + credentials.
     if std::env::var("LIVE_CUSTODY").unwrap_or_default() != "1" {
         let cfg = LiveCustodyConfig::stub("vault", true, true, false);
         let r = LiveCustodyContract::check(cfg);

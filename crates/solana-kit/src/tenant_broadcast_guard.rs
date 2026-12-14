@@ -141,6 +141,46 @@ impl TenantBroadcastDeny {
     }
 }
 
+/// Every stable deny label, in declaration order. Kept beside the enum so a
+/// new variant is added here too — `deny_labels_cover_every_variant` below
+/// fails otherwise.
+pub const TENANT_DENY_LABELS: &[&str] = &[
+    "missing_tenant_meta",
+    "organization_mismatch",
+    "runtime_mismatch",
+    "generation_mismatch",
+    "module_mismatch",
+    "wallet_mismatch",
+    "signer_revoked",
+    "runtime_fenced",
+    "signer_inactive",
+    "signer_key_mismatch",
+];
+
+/// Does this failure detail carry a tenant broadcast-guard veto?
+///
+/// A module sees the guard's veto as TEXT: the pipeline flattens the
+/// executor's `ExecutionResult.error` into a rejection detail, so the
+/// classification has to key on the stable machine label rather than on
+/// prose. [`TenantBroadcastDeny::detail`] always starts with `"{label}:"`,
+/// and a caller may prefix its own context, so the labelled form is matched
+/// anywhere in the string. Matching prose (as an earlier revision did) silently
+/// stops recognising vetoes the moment the wording changes, which hides a
+/// security-relevant refusal inside the ordinary rejection count.
+pub fn is_tenant_broadcast_denial(detail: &str) -> bool {
+    TENANT_DENY_LABELS.iter().any(|label| {
+        let mut rest = detail;
+        while let Some(at) = rest.find(label) {
+            let after = &rest[at + label.len()..];
+            if after.starts_with(':') {
+                return true;
+            }
+            rest = after;
+        }
+        false
+    })
+}
+
 impl std::fmt::Display for TenantBroadcastDeny {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.detail())
@@ -578,6 +618,85 @@ mod tests {
     use bot_core::tenant::{
         OrganizationId, RuntimeGeneration, RuntimeId, TenantSignerRef, TenantWalletRef,
     };
+
+    /// Every variant must be classifiable from its own detail text, and every
+    /// label it can produce must be in the published list. A new deny variant
+    /// that is not added to `TENANT_DENY_LABELS` fails here rather than quietly
+    /// becoming an "ordinary rejection" in a module's counters.
+    #[test]
+    fn deny_labels_cover_every_variant() {
+        let org = OrganizationId::new();
+        let all = vec![
+            TenantBroadcastDeny::MissingTenantMeta,
+            TenantBroadcastDeny::OrganizationMismatch {
+                expected: org,
+                presented: org,
+            },
+            TenantBroadcastDeny::RuntimeMismatch,
+            TenantBroadcastDeny::GenerationMismatch,
+            TenantBroadcastDeny::ModuleMismatch {
+                expected: BotModule::Copy,
+                presented: BotModule::Sniper,
+            },
+            TenantBroadcastDeny::WalletMismatch,
+            TenantBroadcastDeny::SignerRevoked,
+            TenantBroadcastDeny::RuntimeFenced {
+                detail: "rotated".into(),
+                source: "test",
+            },
+            TenantBroadcastDeny::SignerInactive {
+                detail: "revoked".into(),
+                source: "test",
+            },
+            TenantBroadcastDeny::SignerKeyMismatch {
+                detail: "key changed".into(),
+                source: "test",
+            },
+        ];
+        assert_eq!(
+            all.len(),
+            TENANT_DENY_LABELS.len(),
+            "a new deny variant must also be published in TENANT_DENY_LABELS"
+        );
+        for deny in all {
+            let label = deny.as_str();
+            assert!(
+                TENANT_DENY_LABELS.contains(&label),
+                "{label} is missing from TENANT_DENY_LABELS"
+            );
+            let detail = deny.detail();
+            assert!(
+                detail.starts_with(&format!("{label}:")),
+                "detail must lead with the stable label: {detail}"
+            );
+            assert!(
+                is_tenant_broadcast_denial(&detail),
+                "a guard veto must be recognisable from its detail: {detail}"
+            );
+            // A module may wrap the veto with its own context.
+            assert!(is_tenant_broadcast_denial(&format!(
+                "copy buy failed: {detail}"
+            )));
+        }
+    }
+
+    #[test]
+    fn ordinary_failures_are_not_guard_vetoes() {
+        for detail in [
+            "",
+            "Blockhash not found",
+            "Transaction simulation failed: InsufficientFundsForRent",
+            // The label alone, without the labelled form, is not a veto: a
+            // config key or a log line may mention it.
+            "runtime_fenced",
+            "the operator asked about runtime_fenced behaviour",
+        ] {
+            assert!(
+                !is_tenant_broadcast_denial(detail),
+                "must not classify an ordinary failure as a guard veto: {detail}"
+            );
+        }
+    }
 
     fn issued(
         module: BotModule,

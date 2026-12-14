@@ -248,6 +248,21 @@ async fn bot_app_tenant_scope_isolates_trading_control_and_audit_tables() {
         .expect("seed backtest run");
     }
 
+    // This suite seeds audit rows with PLACEHOLDER hashes ('previous'/'event')
+    // to exercise RLS, and removes them again at the end. If it fails partway
+    // through, those rows used to stay behind and broke the GLOBAL audit hash
+    // chain for every later suite (`db_integration::audit_chain_*` then reports
+    // tampering that this test wrote). Clear any leftovers from a previous
+    // failed run first, so the suite is re-runnable. The predicate matches only
+    // this test's own placeholder rows — never a real audit event.
+    sqlx::query(
+        "DELETE FROM audit_events
+          WHERE actor = 'rls-test' AND prev_hash = 'previous' AND hash = 'event'",
+    )
+    .execute(&pool)
+    .await
+    .expect("clear leftover RLS placeholder audit rows");
+
     let audit_a = -((Uuid::new_v4().as_u128() % (i64::MAX as u128)) as i64);
     let audit_b = audit_a.saturating_sub(1);
     seed_audit_row(&pool, org_a, audit_a)

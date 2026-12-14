@@ -1822,6 +1822,7 @@ mod tests {
 
     #[test]
     fn client_secret_encryption_round_trips_when_keyed() {
+        let _env = crate::test_env::PROCESS_ENV.blocking_lock();
         std::env::set_var(SSO_KEY_ENV, STANDARD_NO_PAD.encode([9u8; 32]));
         let enc = encrypt_client_secret("super-secret-value").unwrap();
         assert!(enc.starts_with(ENC_PREFIX));

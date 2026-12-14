@@ -1,5 +1,5 @@
 //! Production server adapter duplicate readback against real PostgreSQL.
-//! Requires an isolated POSTGRES_URL and explicit `--ignored`; does not test settlement.
+//! Requires an isolated POSTGRES_URL (env-gated, NOT `#[ignore]`d); does not test settlement.
 use bot_core::accounting::{fill_event, Applied, EventSide, GlobalLedger};
 use bot_core::config::DatabaseConfig;
 use bot_core::db::{accounting::AccountingRepo, Database};

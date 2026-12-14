@@ -75,10 +75,13 @@ pub mod exit_policy;
 pub mod gates;
 pub mod limit_orders;
 pub mod market;
+pub mod migration;
 pub mod pipeline;
+pub mod platform_fee;
 pub mod replay;
 pub mod risk_intel;
 pub mod slippage;
+pub mod social;
 pub mod tenant_context;
 pub mod tenant_executor;
 pub mod tenant_state;
@@ -194,6 +197,10 @@ pub struct Sniper {
     /// sweeper after every partial/full exit. Entry-only persistence is
     /// insufficient because the risk oracle consumes the durable row.
     tenant_position_sink: Option<Arc<dyn crate::tenant_executor::TenantExecutionSink>>,
+    /// Tenant fee-projection sink (batch 36): the entry direct-curve seam
+    /// records the acting tenant's assessed fee projection, like the copy
+    /// entry (batch 32). `None` = operator mode, no projection.
+    fee_projection: Option<Arc<dyn crate::platform_fee::SniperFeeProjection>>,
     /// An ambiguous live entry has no booked position. This latch is local to
     /// this sniper and its sweeper, not durable or cross-replica coordination.
     unbooked_entry: Arc<std::sync::atomic::AtomicBool>,
@@ -217,6 +224,14 @@ pub struct Sniper {
     /// exit sweeper. The service owns the creator ledger and sell-probe
     /// cache; cloning this handle for the sweeper preserves that one owner.
     risk_intel: crate::risk_intel::service::RiskIntelService,
+    /// OPTIONAL external risk-intelligence gate (`[sniper.risk_intel]`).
+    /// Built once from the startup config; `None` (the default — no provider
+    /// enabled) keeps the entry path byte-for-byte unchanged. When present,
+    /// every entry consults it AFTER the local safety gates; a flagged or
+    /// (with `fail_closed`) unavailable verdict refuses the entry. Changing
+    /// the provider set requires a restart — the clients carry credentials
+    /// and verified parsers, not runtime toggles.
+    external_risk: Option<crate::risk_intel::providers::ExternalRiskGate>,
     /// OPTIONAL recorded-launch-data sink (BATCH 02). Attached by the server
     /// in the integration batch; when `None` (the default) the sniper is
     /// byte-for-byte unchanged. When `Some`, every observed launch is
@@ -240,6 +255,8 @@ impl Sniper {
         let policy = exec_policy(&cfg);
         let mut executor = Executor::new(rpc.clone(), wallet.clone(), policy)
             .with_fee_policy(solana_kit::execute::fee_policy_from_config(&cfg));
+        // Landing router (`[landing]`), batch 16. No-op when disabled.
+        executor = solana_kit::execute::attach_landing(executor, &cfg);
         // Dynamic Jito tip (GAP-MAP P1): priced from the tip floor when
         // `execution.jito_dynamic_tip_percentile > 0`.
         if let Some(tip) = solana_kit::execute::dynamic_tip_from_config(&cfg) {
@@ -262,6 +279,12 @@ impl Sniper {
             Arc::new(RwLock::new(store))
         };
 
+        // External risk providers (Part A batch 6): off by default. A refused
+        // enabled provider with fail_closed on is a startup error here, not a
+        // silently skipped check.
+        let external_risk =
+            crate::risk_intel::providers::ExternalRiskGate::from_config(&cfg.sniper.risk_intel)?;
+
         Ok(Sniper {
             state,
             rpc,
@@ -275,6 +298,7 @@ impl Sniper {
             tenant: None,
             tenant_guard: None,
             tenant_position_sink: None,
+            fee_projection: None,
             unbooked_entry: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             unbooked_exit: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             exits: exit::ExitTracker::default(),
@@ -282,6 +306,7 @@ impl Sniper {
             dev_sell_rx: None,
             dev_sell_tx: None,
             risk_intel: crate::risk_intel::service::RiskIntelService::new(),
+            external_risk,
             recorder: None,
         })
     }
@@ -376,6 +401,25 @@ impl Sniper {
     ) -> Self {
         self.tenant_position_sink = Some(sink);
         self
+    }
+
+    /// Attach the tenant fee-projection sink (batch 36). Without it the sniper
+    /// records no fee projection; operator mode is unchanged.
+    #[must_use]
+    pub fn with_fee_projection(
+        mut self,
+        projection: Arc<dyn crate::platform_fee::SniperFeeProjection>,
+    ) -> Self {
+        self.fee_projection = Some(projection);
+        self
+    }
+
+    /// Replace the fee-projection sink on an already-built sniper (batch 36).
+    pub fn set_fee_projection(
+        &mut self,
+        projection: Option<Arc<dyn crate::platform_fee::SniperFeeProjection>>,
+    ) {
+        self.fee_projection = projection;
     }
 
     /// The tenant broadcast guard this bot submits through (the copy bot's
@@ -547,6 +591,8 @@ impl Sniper {
                 exec_policy(&sweeper_cfg),
             )
             .with_fee_policy(solana_kit::execute::fee_policy_from_config(&sweeper_cfg));
+            // The sweeper uses the same landing routes as entries (batch 16).
+            sweeper_executor = solana_kit::execute::attach_landing(sweeper_executor, &sweeper_cfg);
             if let Some(tip) = solana_kit::execute::dynamic_tip_from_config(&sweeper_cfg) {
                 sweeper_executor = sweeper_executor.with_dynamic_tip(tip);
             }
@@ -589,6 +635,7 @@ impl Sniper {
                 tenant: self.tenant.clone(),
                 tenant_guard: self.tenant_guard.clone(),
                 tenant_position_sink: self.tenant_position_sink.clone(),
+                fee_projection: self.fee_projection.clone(),
                 unbooked_entry: self.unbooked_entry.clone(),
                 unbooked_exit: self.unbooked_exit.clone(),
                 exits: exit::ExitTracker::default(),
@@ -596,6 +643,9 @@ impl Sniper {
                 dev_sell_rx: sweeper_dev_sell_rx,
                 dev_sell_tx: self.dev_sell_tx.clone(),
                 risk_intel: self.risk_intel.clone(),
+                // The exit sweeper never enters positions, so it carries no
+                // external entry gate (exits are never blocked by a vendor).
+                external_risk: None,
                 // The exit sweeper never records launches; only the main
                 // detection loop feeds the recorder.
                 recorder: None,

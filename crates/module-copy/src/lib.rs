@@ -36,6 +36,7 @@
 
 pub mod audit;
 pub mod balance_observation;
+pub mod discovery;
 pub mod event;
 pub mod event_dedup;
 pub mod event_ordering;
@@ -47,12 +48,14 @@ pub mod metrics;
 pub mod mirror;
 pub mod platform_fee;
 pub mod policy;
+pub mod policy_snapshot;
 pub mod reconcile;
 pub mod recovery;
 pub mod sizing;
 pub mod tenant_context;
 pub mod tenant_executor;
 pub mod tenant_state;
+pub mod wallet_tracker;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -70,6 +73,7 @@ use bot_core::state::Shared;
 
 use crate::feeds::{CopyFeed, CopyFeedHandle};
 use solana_kit::execute::{ExecPolicy, Executor};
+use solana_kit::jupiter::Jupiter;
 use solana_kit::layout::LayoutStore;
 use solana_kit::rpc::Rpc;
 use solana_kit::signer::SignerRegistry;
@@ -156,6 +160,10 @@ impl Drop for OwnedTask {
 pub struct CopyBot {
     state: Shared,
     rpc: Rpc,
+    /// Aggregator client for graduated mints. Injected so the graduated
+    /// money path can be driven against a scripted aggregator offline;
+    /// defaults to the public endpoints.
+    jupiter: Jupiter,
     wallet: Arc<Wallet>,
     executor: Executor,
     risk: RiskEngine,
@@ -178,6 +186,11 @@ pub struct CopyBot {
     /// Durable journal (TASK 3 §09): leaders, processed events, links. The
     /// server injects the Postgres store; the in-memory store is the default.
     store: Arc<dyn CopyStore>,
+    /// Tenant fee-projection sink (batch 32). When bound AND a tenant context
+    /// is present, the entry direct-curve seam records the acting tenant's
+    /// immutable fee projection (0076) tied to the intent-time policy (0077).
+    /// `None` = operator mode / no projection: behaviour unchanged.
+    fee_projection: Option<Arc<dyn crate::platform_fee::CopyFeeProjection>>,
     /// The copy journal missed a live ambiguous outcome, or the sweeper had
     /// an ambiguous exit (which it cannot journal as a copy event). Restart
     /// loses this process-local latch; it is not shared across replicas and
@@ -221,6 +234,8 @@ impl CopyBot {
             solana_kit::execute::exec_policy_from_config(&cfg),
         )
         .with_fee_policy(solana_kit::execute::fee_policy_from_config(&cfg));
+        // Landing router (`[landing]`), batch 16. No-op when disabled.
+        executor = solana_kit::execute::attach_landing(executor, &cfg);
         // Dynamic Jito tip (GAP-MAP P1).
         if let Some(tip) = solana_kit::execute::dynamic_tip_from_config(&cfg) {
             executor = executor.with_dynamic_tip(tip);
@@ -241,16 +256,34 @@ impl CopyBot {
             risk,
             layouts,
             signers,
+            jupiter: Jupiter::new(),
             intents: None,
             ownership: None,
             leaders: Arc::new(RwLock::new(leaders)),
             ordering: OrderingTracker::new(cfg.copy.strict_ordering),
             store: Arc::new(MemoryCopyStore::new()),
+            fee_projection: None,
             unjournaled_ambiguity: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             sequence: 0,
             tenant: None,
             tenant_guard: None,
         }
+    }
+
+    /// Point the aggregator client at specific endpoints. Production keeps
+    /// the defaults; a test drives the graduated buy/exit path against a
+    /// scripted quote server instead of the public API.
+    #[must_use]
+    pub fn with_jupiter(mut self, jupiter: Jupiter) -> Self {
+        self.jupiter = jupiter;
+        self
+    }
+
+    /// Replace the Jupiter client on an already-built bot (batch 34). The
+    /// entry/exit Jupiter seams use this client, so a scripted quote server can
+    /// be injected into a factory-built tenant engine for offline proof.
+    pub fn set_jupiter(&mut self, jupiter: Jupiter) {
+        self.jupiter = jupiter;
     }
 
     /// Attach the write-ahead intent journal (§I crash point C). Broadcasts
@@ -279,6 +312,33 @@ impl CopyBot {
     pub fn with_copy_store(mut self, store: Arc<dyn CopyStore>) -> Self {
         self.store = store;
         self
+    }
+
+    /// Replace the journal store in place. A tenant executor is already
+    /// constructed when its tenant-scoped store becomes available, so the
+    /// builder form above cannot reach it.
+    pub fn set_copy_store(&mut self, store: Arc<dyn CopyStore>) {
+        self.store = store;
+    }
+
+    /// Attach the tenant fee-projection sink (batch 32). Without it the engine
+    /// records no fee projection; operator mode is unchanged.
+    #[must_use]
+    pub fn with_fee_projection(
+        mut self,
+        projection: Arc<dyn crate::platform_fee::CopyFeeProjection>,
+    ) -> Self {
+        self.fee_projection = Some(projection);
+        self
+    }
+
+    /// Replace the fee-projection sink in place (the tenant executor is already
+    /// constructed when its tenant-scoped projection becomes available).
+    pub fn set_fee_projection(
+        &mut self,
+        projection: Arc<dyn crate::platform_fee::CopyFeeProjection>,
+    ) {
+        self.fee_projection = Some(projection);
     }
 
     /// Bind this copy bot to ONE tenant (PROMPT 4/10 §C).
@@ -773,9 +833,11 @@ impl CopyBot {
         let res = exit::sell_position(
             &self.state,
             &self.rpc,
+            &self.jupiter,
             &self.wallet,
             &mut self.executor,
             self.tenant.as_ref(),
+            self.fee_projection.as_ref(),
             &self.layouts,
             &self.risk,
             &position,
@@ -844,6 +906,31 @@ impl CopyBot {
             .collect()
     }
 
+    /// Build the bot's exit sweeper, bound exactly as [`Self::run`] binds it:
+    /// the durable journal guard, the tenant fee-projection sink (batch 33),
+    /// and — in tenant mode — the tenant broadcast guard on the sweeper's own
+    /// executor (fail closed on a wallet mismatch). Exposed so a single
+    /// [`exit::ExitSweeper::sweep_once`] can be driven deterministically against
+    /// the real tenant wiring (batch 35); `run` spawns this same sweeper.
+    pub async fn exit_sweeper(&self) -> BotResult<exit::ExitSweeper> {
+        let mut sweeper = exit::ExitSweeper::new(
+            self.state.clone(),
+            self.rpc.clone(),
+            self.wallet.clone(),
+            self.layouts.clone(),
+            self.signers.clone(),
+            self.intents.clone(),
+            self.ownership.clone(),
+        )
+        .await
+        .with_journal_guard(self.store.clone(), self.unjournaled_ambiguity.clone());
+        sweeper.set_fee_projection(self.fee_projection.clone());
+        if let Some(guard) = &self.tenant_guard {
+            sweeper = sweeper.with_tenant_context(std::sync::Arc::clone(guard))?;
+        }
+        Ok(sweeper)
+    }
+
     /// Run the copy bot until the task is aborted.
     pub async fn run(&mut self, mut feeds: CopyFeedHandle) -> BotResult<()> {
         self.state.set_running(BotModule::Copy, true, true).await;
@@ -863,42 +950,27 @@ impl CopyBot {
                 .await;
         }
 
-        // Independent exit sweeper for our own TP/SL on mirrored positions.
-        let mut sweeper = exit::ExitSweeper::new(
-            self.state.clone(),
-            self.rpc.clone(),
-            self.wallet.clone(),
-            self.layouts.clone(),
-            self.signers.clone(),
-            self.intents.clone(),
-            self.ownership.clone(),
-        )
-        .await
-        .with_journal_guard(self.store.clone(), self.unjournaled_ambiguity.clone());
-        // Tenant mode (PROMPT 4/10 §C): the sweeper builds its OWN
-        // executor, so the tenant broadcast guard must be attached here
-        // too — an unguarded sweeper would be a tenant-boundary hole.
-        // Fail closed: if the guard cannot be attached the run STOPS
-        // rather than continue with a deployment-global sweeper.
-        let sweeper_task = if let Some(guard) = &self.tenant_guard {
-            match sweeper.with_tenant_context(std::sync::Arc::clone(guard)) {
-                Ok(mut guarded) => tokio::spawn(async move { guarded.run().await }),
-                Err(e) => {
-                    error!(error = %e, "tenant exit sweeper guard attach failed");
-                    self.state
-                        .record_error(
-                            BotModule::Copy,
-                            &format!("tenant sweeper guard attach failed: {e}"),
-                        )
-                        .await;
-                    self.state.set_running(BotModule::Copy, false, false).await;
-                    feeds.shutdown().await;
-                    return Err(e);
-                }
+        // Independent exit sweeper for our own TP/SL on mirrored positions,
+        // bound exactly as `exit_sweeper` binds it (journal guard, fee
+        // projection sink, tenant broadcast guard). Fail closed: if the tenant
+        // guard cannot be attached the run STOPS rather than continue with a
+        // deployment-global sweeper.
+        let mut sweeper = match self.exit_sweeper().await {
+            Ok(sweeper) => sweeper,
+            Err(e) => {
+                error!(error = %e, "tenant exit sweeper guard attach failed");
+                self.state
+                    .record_error(
+                        BotModule::Copy,
+                        &format!("tenant sweeper guard attach failed: {e}"),
+                    )
+                    .await;
+                self.state.set_running(BotModule::Copy, false, false).await;
+                feeds.shutdown().await;
+                return Err(e);
             }
-        } else {
-            tokio::spawn(async move { sweeper.run().await })
         };
+        let sweeper_task = tokio::spawn(async move { sweeper.run().await });
         let sweeper = OwnedTask::new(sweeper_task, "copy exit sweeper");
 
         info!(wallets = cfg.copy.wallets.len(), "copy-trading bot running");

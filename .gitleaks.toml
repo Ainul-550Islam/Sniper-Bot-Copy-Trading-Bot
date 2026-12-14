@@ -62,3 +62,32 @@ regexes = [
   # Public, on-chain identifiers — not secrets.
   '''0x4D97DCd97eC945f40cF65F87097ACe5EA0476045''', # Polymarket Conditional Tokens (public contract)
 ]
+
+# ---------------------------------------------------------------------------
+# Custom rules (Part A batch 10). The live-validation harnesses read funded
+# key material from the environment (SOLANA_KEYPAIR, POLYMARKET_PRIVATE_KEY);
+# these rules make sure a real keypair can never be committed by accident.
+# The default rules catch PEM blocks and cloud keys but NOT a Solana CLI
+# keypair (a 64-byte JSON array) or a bare secp256k1 hex key, so we add them.
+# Test fixtures are already excluded by the path allowlist above.
+# ---------------------------------------------------------------------------
+
+# A Solana CLI keypair file is `[b0,b1,…,b63]` — 64 byte integers. The first
+# 32 are the secret scalar, the last 32 the public key. This shape is the
+# `solana-keygen new -o id.json` output and is never legitimate in source.
+[[rules]]
+id = "solana-keypair-json-array"
+description = "Solana CLI keypair (64-byte JSON array) — funded secret key material"
+regex = '''\[\s*(?:[0-9]{1,3}\s*,\s*){63}[0-9]{1,3}\s*\]'''
+tags = ["key", "solana", "keypair"]
+
+# A funded secret assigned to a key-shaped name: a base58 64-byte Solana
+# secret (87–88 chars) or a 64-hex secp256k1/EVM private key, optionally
+# 0x-prefixed and quoted. Placeholders (<kp>, mock-key, …) do not match the
+# value charset/length, and the allowlist still excludes test trees.
+[[rules]]
+id = "funded-keypair-env-assignment"
+description = "Funded private key / keypair assigned to a secret-shaped variable"
+regex = '''(?i)(?:SOLANA_KEYPAIR|POLYMARKET_PRIVATE_KEY|PRIVATE_KEY|SECRET_KEY|WALLET_SECRET)\s*[=:]\s*["']?(?:[1-9A-HJ-NP-Za-km-z]{87,88}|(?:0x)?[0-9a-fA-F]{64})["']?'''
+keywords = ["KEYPAIR", "PRIVATE_KEY", "SECRET_KEY", "WALLET_SECRET"]
+tags = ["key", "solana", "evm", "keypair"]

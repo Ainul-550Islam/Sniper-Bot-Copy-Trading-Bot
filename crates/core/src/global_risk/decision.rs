@@ -20,6 +20,15 @@ pub enum GlobalRejectReason {
     VenueKillSwitch,
     /// The strategy is killed (`[global_risk].killed_strategies` or an operator).
     StrategyKillSwitch,
+    /// The durable kill-switch journal could not be read at startup, so the
+    /// runtime-engaged switches are UNKNOWN. An operator's emergency stop must
+    /// never be lost by a restart, so entries are refused until the journal is
+    /// readable again (fail closed, not fail open).
+    SwitchJournalUnavailable,
+    /// A renewal for a still-held entry reservation found the durable lease
+    /// gone or unwritable. Cluster-wide capacity can no longer be proved, so
+    /// new entries are refused until a renewal succeeds (fail closed).
+    ReservationLeaseLost,
     /// A reference-denominated limit is on but the request's quote asset has
     /// no reference rate — the limit cannot be evaluated, so the entry is
     /// refused (fail closed).
@@ -51,10 +60,12 @@ pub enum GlobalRejectReason {
 
 impl GlobalRejectReason {
     /// Every reason, stable order.
-    pub const ALL: [GlobalRejectReason; 15] = [
+    pub const ALL: [GlobalRejectReason; 17] = [
         GlobalRejectReason::GlobalKillSwitch,
         GlobalRejectReason::VenueKillSwitch,
         GlobalRejectReason::StrategyKillSwitch,
+        GlobalRejectReason::SwitchJournalUnavailable,
+        GlobalRejectReason::ReservationLeaseLost,
         GlobalRejectReason::ReferenceRateMissing,
         GlobalRejectReason::MaxOpenPositions,
         GlobalRejectReason::OrderNotional,
@@ -75,6 +86,8 @@ impl GlobalRejectReason {
             GlobalRejectReason::GlobalKillSwitch => "global_kill_switch",
             GlobalRejectReason::VenueKillSwitch => "venue_kill_switch",
             GlobalRejectReason::StrategyKillSwitch => "strategy_kill_switch",
+            GlobalRejectReason::SwitchJournalUnavailable => "switch_journal_unavailable",
+            GlobalRejectReason::ReservationLeaseLost => "reservation_lease_lost",
             GlobalRejectReason::ReferenceRateMissing => "reference_rate_missing",
             GlobalRejectReason::MaxOpenPositions => "max_open_positions",
             GlobalRejectReason::OrderNotional => "order_notional",
@@ -113,13 +126,15 @@ impl GlobalRejectReason {
         )
     }
 
-    /// True for the three kill switches.
+    /// True for the kill-switch family, including the fail-closed refusal
+    /// when the switch journal itself could not be read.
     pub fn is_kill_switch(&self) -> bool {
         matches!(
             self,
             GlobalRejectReason::GlobalKillSwitch
                 | GlobalRejectReason::VenueKillSwitch
                 | GlobalRejectReason::StrategyKillSwitch
+                | GlobalRejectReason::SwitchJournalUnavailable
         )
     }
 }
@@ -246,10 +261,37 @@ impl GlobalRiskDecision {
     }
 }
 
+/// Version tag baked into every decision id. `v2` added the replica and the
+/// acting organization: with `v1`, two replicas that decided the same request
+/// in the same millisecond at the same local sequence number produced the
+/// SAME id, so one replica's decision could overwrite another's journal row.
+pub(crate) const DECISION_ID_VERSION: &str = "global-risk-decision-v2";
+
 /// Deterministic decision id.
-pub(crate) fn decision_id(req: &GlobalRiskRequest, ts: DateTime<Utc>, seq: u64) -> String {
+///
+/// `seq` is per-replica, so the replica identity is part of the hash — not
+/// optional decoration. `organization` is included when the caller knows it
+/// (tenant entry path); the deployment-global path passes `None` and is
+/// hashed as `-`.
+pub(crate) fn decision_id(
+    req: &GlobalRiskRequest,
+    ts: DateTime<Utc>,
+    seq: u64,
+    replica_id: &str,
+    organization: Option<crate::tenant::OrganizationId>,
+) -> String {
     let mut h = Sha256::new();
-    h.update(b"global-risk-decision-v1|");
+    h.update(DECISION_ID_VERSION.as_bytes());
+    h.update(b"|");
+    h.update(replica_id.as_bytes());
+    h.update(b"|");
+    h.update(
+        organization
+            .map(|o| o.to_string())
+            .unwrap_or_else(|| "-".into())
+            .as_bytes(),
+    );
+    h.update(b"|");
     h.update(req.module.as_str().as_bytes());
     h.update(b"|");
     h.update(req.venue.as_str().as_bytes());
@@ -278,7 +320,13 @@ mod tests {
         assert!(GlobalRejectReason::PortfolioExposure.is_exposure_limit());
         assert!(!GlobalRejectReason::DailyLoss.is_exposure_limit());
         assert!(GlobalRejectReason::VenueKillSwitch.is_kill_switch());
-        assert_eq!(GlobalRejectReason::ALL.len(), 15);
+        assert!(GlobalRejectReason::SwitchJournalUnavailable.is_kill_switch());
+        assert!(!GlobalRejectReason::SwitchJournalUnavailable.is_exposure_limit());
+        // A lost reservation lease is neither an operator stop nor an exposure
+        // cap: it is "the risk plane cannot prove capacity right now".
+        assert!(!GlobalRejectReason::ReservationLeaseLost.is_kill_switch());
+        assert!(!GlobalRejectReason::ReservationLeaseLost.is_exposure_limit());
+        assert_eq!(GlobalRejectReason::ALL.len(), 17);
     }
 
     #[test]
@@ -294,7 +342,63 @@ mod tests {
             mode: ExecutionMode::Paper,
         };
         let ts = Utc::now();
-        assert_eq!(decision_id(&req, ts, 1), decision_id(&req, ts, 1));
-        assert_ne!(decision_id(&req, ts, 1), decision_id(&req, ts, 2));
+        assert_eq!(
+            decision_id(&req, ts, 1, "replica-a", None),
+            decision_id(&req, ts, 1, "replica-a", None)
+        );
+        assert_ne!(
+            decision_id(&req, ts, 1, "replica-a", None),
+            decision_id(&req, ts, 2, "replica-a", None)
+        );
+    }
+
+    /// `seq` is per-replica. Without the replica in the hash, two replicas
+    /// deciding the same request in the same millisecond at the same local
+    /// sequence produced ONE id, so one replica's decision overwrote the
+    /// other's journal row.
+    #[test]
+    fn two_replicas_never_share_a_decision_id() {
+        let req = GlobalRiskRequest {
+            module: BotModule::Copy,
+            venue: Venue::PumpFun,
+            wallet: "w".into(),
+            strategy: "copy:leader".into(),
+            asset: "MINT".into(),
+            quote_asset: "SOL".into(),
+            requested_quote: 1.0,
+            mode: ExecutionMode::Paper,
+        };
+        let ts = Utc::now();
+        assert_ne!(
+            decision_id(&req, ts, 7, "replica-a", None),
+            decision_id(&req, ts, 7, "replica-b", None)
+        );
+    }
+
+    /// Two tenants' identical requests are different decisions.
+    #[test]
+    fn two_organizations_never_share_a_decision_id() {
+        let req = GlobalRiskRequest {
+            module: BotModule::Sniper,
+            venue: Venue::PumpFun,
+            wallet: "w".into(),
+            strategy: "sniper".into(),
+            asset: "MINT".into(),
+            quote_asset: "SOL".into(),
+            requested_quote: 1.0,
+            mode: ExecutionMode::Paper,
+        };
+        let ts = Utc::now();
+        let org_a = crate::tenant::OrganizationId::new();
+        let org_b = crate::tenant::OrganizationId::new();
+        assert_ne!(
+            decision_id(&req, ts, 1, "replica-a", Some(org_a)),
+            decision_id(&req, ts, 1, "replica-a", Some(org_b))
+        );
+        // The deployment-global path (None) is its own scope, not tenant A's.
+        assert_ne!(
+            decision_id(&req, ts, 1, "replica-a", None),
+            decision_id(&req, ts, 1, "replica-a", Some(org_a))
+        );
     }
 }

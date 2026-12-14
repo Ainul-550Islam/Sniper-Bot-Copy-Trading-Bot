@@ -325,6 +325,7 @@ mod tests {
 
     #[test]
     fn stripe_not_configured_returns_typed_error() {
+        let _env = crate::test_env::PROCESS_ENV.blocking_lock();
         let prev = std::env::var("STRIPE_API_KEY").ok();
         std::env::remove_var("STRIPE_API_KEY");
         let err = StripeAdapter::from_env();
@@ -340,6 +341,7 @@ mod tests {
 
     #[tokio::test]
     async fn stripe_checkout_requires_live_flag() {
+        let _live_billing = crate::test_env::PROCESS_ENV.lock().await;
         let prev_key = std::env::var("STRIPE_API_KEY").ok();
         let prev_live = std::env::var("LIVE_BILLING").ok();
         std::env::set_var("STRIPE_API_KEY", "sk_test_12345678");
@@ -371,6 +373,7 @@ mod tests {
     /// closed. `#[ignore]` used to hide whether any of that was true.
     #[tokio::test]
     async fn stripe_live_checkout_requires_live_billing_opt_in() {
+        let _live_billing = crate::test_env::PROCESS_ENV.lock().await;
         let key = std::env::var("STRIPE_API_KEY")
             .ok()
             .filter(|v| !v.trim().is_empty());
@@ -453,6 +456,7 @@ mod tests {
 
     #[tokio::test]
     async fn stripe_handles_401_without_leaking_key() {
+        let _live_billing = crate::test_env::PROCESS_ENV.lock().await;
         let prev_live = std::env::var("LIVE_BILLING").ok();
         std::env::set_var("LIVE_BILLING", "1");
         let base = mock_stripe_server(401, serde_json::json!({"error": "unauthorized"})).await;
@@ -480,6 +484,7 @@ mod tests {
 
     #[tokio::test]
     async fn stripe_handles_403_without_leaking_key() {
+        let _live_billing = crate::test_env::PROCESS_ENV.lock().await;
         let prev_live = std::env::var("LIVE_BILLING").ok();
         std::env::set_var("LIVE_BILLING", "1");
         let base = mock_stripe_server(403, serde_json::json!({"error": "forbidden"})).await;
@@ -506,6 +511,7 @@ mod tests {
 
     #[tokio::test]
     async fn stripe_handles_500_without_leaking_key() {
+        let _live_billing = crate::test_env::PROCESS_ENV.lock().await;
         let prev_live = std::env::var("LIVE_BILLING").ok();
         std::env::set_var("LIVE_BILLING", "1");
         let base = mock_stripe_server(500, serde_json::json!({"error": "internal"})).await;
@@ -532,6 +538,7 @@ mod tests {
 
     #[tokio::test]
     async fn stripe_handles_malformed_json() {
+        let _live_billing = crate::test_env::PROCESS_ENV.lock().await;
         let prev_live = std::env::var("LIVE_BILLING").ok();
         std::env::set_var("LIVE_BILLING", "1");
         // Return 200 with invalid JSON body (plain text)
@@ -568,6 +575,7 @@ mod tests {
 
     #[tokio::test]
     async fn stripe_handles_missing_url() {
+        let _live_billing = crate::test_env::PROCESS_ENV.lock().await;
         let prev_live = std::env::var("LIVE_BILLING").ok();
         std::env::set_var("LIVE_BILLING", "1");
         let base = mock_stripe_server(
@@ -597,6 +605,7 @@ mod tests {
 
     #[tokio::test]
     async fn stripe_propagates_idempotency_key() {
+        let _live_billing = crate::test_env::PROCESS_ENV.lock().await;
         let prev_live = std::env::var("LIVE_BILLING").ok();
         std::env::set_var("LIVE_BILLING", "1");
         use axum::{http::HeaderMap, routing::post, Json, Router};
@@ -646,6 +655,7 @@ mod tests {
 
     #[tokio::test]
     async fn stripe_missing_session_id_is_an_error() {
+        let _live_billing = crate::test_env::PROCESS_ENV.lock().await;
         let prev_live = std::env::var("LIVE_BILLING").ok();
         std::env::set_var("LIVE_BILLING", "1");
         // 200 with a URL but no id: an unusable provider identity must not be
@@ -677,6 +687,7 @@ mod tests {
 
     #[tokio::test]
     async fn stripe_timeout_is_a_bounded_classified_error() {
+        let _live_billing = crate::test_env::PROCESS_ENV.lock().await;
         let prev_live = std::env::var("LIVE_BILLING").ok();
         std::env::set_var("LIVE_BILLING", "1");
         // Provider that never answers within the client timeout.

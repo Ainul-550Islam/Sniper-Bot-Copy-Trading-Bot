@@ -155,11 +155,11 @@ async fn a_correctly_bound_tenant_execution_passes_the_gate() {
         .await
         .expect("submit");
     assert_ne!(result.status, ExecStatus::Skipped);
-    assert!(!result
-        .error
-        .as_deref()
-        .unwrap_or("")
-        .contains("tenant broadcast denied"));
+    assert!(
+        !solana_kit::tenant_broadcast_guard::is_tenant_broadcast_denial(
+            result.error.as_deref().unwrap_or("")
+        )
+    );
     // Paper fill: nothing left the process.
     assert!(result.paper);
 }

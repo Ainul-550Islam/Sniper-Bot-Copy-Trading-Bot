@@ -276,7 +276,7 @@ impl PolyBot {
             wallet: self.ledger_wallet(),
             strategy: signal.strategy.to_string(),
         };
-        let risk_decision = self.risk.check_entry(&req).await;
+        let mut risk_decision = self.risk.check_entry(&req).await;
         if !risk_decision.allowed() {
             self.publish_risk_rejected(d, &risk_decision.reason).await;
             return Err((
@@ -284,6 +284,13 @@ impl PolyBot {
                 risk_decision.reason.clone(),
             ));
         }
+        // Hold the aggregate-capacity reservation with a progress heartbeat
+        // across order PLACEMENT. This guard lives until `process_signal`
+        // returns; it does not span settlement, which is driven separately by
+        // polling / the user channel. A slow CLOB post can still outlive the
+        // reservation window, and an expired lease would hand this order's
+        // capacity to another replica while the post is still in flight.
+        let _entry_lease = risk_decision.take_reservation().map(|r| r.with_heartbeat());
         self.state.inc_signals(BotModule::Polymarket).await;
         let approved_stake = risk_decision.sized_quote;
         if approved_stake + 1e-9 < d.stake_usd {

@@ -236,43 +236,50 @@ pub enum SendFailure {
 /// money-moving transaction) while misclassifying a definite rejection as
 /// ambiguous merely delays a retry until reconciliation resolves it.
 pub fn classify_send_error(err: &str) -> SendFailure {
-    let lower = err.to_ascii_lowercase();
-    // No response received → we cannot know whether the tx reached a leader.
-    const AMBIGUOUS: &[&str] = &[
-        "timed out",
-        "timeout",
-        "error sending request",
-        "connection closed",
-        "connection reset",
-        "connection refused",
-        "broken pipe",
-        "dns error",
-        "operation timed out",
-    ];
-    // Explicit node rejections: the RPC answered, the tx was not accepted.
-    const DEFINITE: &[&str] = &[
-        "blockhash",
-        "block height",
-        "too many requests",
-        "toomanyrequests",
-        "rate limit",
-        "429",
-        "invalid",
-        "sanitize",
-        "insufficient funds",
-        "rejected",
-        "simulation",
-        "not available",
-    ];
-    if DEFINITE.iter().any(|m| lower.contains(m)) {
-        // DEFINITE wins even if the message also mentions a timeout, because
-        // a rejection proves the endpoint processed (and refused) the tx.
-        return SendFailure::Definite;
+    // ONE classifier, ONE verdict (batch 16).
+    //
+    // This function used to keep its own word table in which "429" / "rate
+    // limit" / "too many requests" were DEFINITE and beat every transport
+    // marker. The typed path disagrees, deliberately: `SendError::from_rpc`
+    // maps `RpcErrorClass::RateLimited` to AMBIGUOUS because "a gateway can
+    // rate-limit after forwarding the transaction". The same real event therefore
+    // got two opposite safety verdicts depending on which code path produced
+    // the error — and the landing routes report failures as TEXT, so wiring
+    // them without this fix would mark a possibly-landed trade as failed.
+    //
+    // `provider::classify_message` is the typed path's source of truth; reuse
+    // it and map exactly as `from_rpc` does. Transport/gateway conditions are
+    // recognised BEFORE any rejection wording, so "invalid certificate" or a
+    // TLS/DNS failure can no longer be mislabelled definite.
+    match crate::provider::classify_message(err) {
+        RpcErrorClass::Timeout
+        | RpcErrorClass::Transport
+        | RpcErrorClass::Unavailable
+        | RpcErrorClass::RateLimited { .. } => SendFailure::Ambiguous,
+        RpcErrorClass::Blockhash => SendFailure::Definite,
+        // `classify_message` returns `Permanent` both for a recognised node
+        // rejection AND as its fallback for unrecognised text. On the typed
+        // path a response is known to exist; here it is not, so unknown text
+        // must stay AMBIGUOUS (the conservative default). Only an explicit
+        // rejection marker makes free text definite.
+        RpcErrorClass::Permanent => {
+            const REJECTED: &[&str] = &[
+                "blockhash",
+                "block height",
+                "invalid",
+                "sanitize",
+                "insufficient funds",
+                "rejected",
+                "simulation",
+            ];
+            let lower = err.to_ascii_lowercase();
+            if REJECTED.iter().any(|m| lower.contains(m)) {
+                SendFailure::Definite
+            } else {
+                SendFailure::Ambiguous
+            }
+        }
     }
-    if AMBIGUOUS.iter().any(|m| lower.contains(m)) {
-        return SendFailure::Ambiguous;
-    }
-    SendFailure::Ambiguous
 }
 
 /// A classified broadcast failure: the message, whether the tx may still
@@ -398,6 +405,16 @@ pub enum BroadcastMode {
     /// but removes the sequential-fallback round trip from the critical
     /// path. Degrades to plain RPC when no `jito_url` is configured.
     Race,
+    /// Route through the configured landing service (`[landing]`): the
+    /// breaker-wrapped provider routes, with sequential failover or parallel
+    /// first-acceptance per config. Selected by `exec_policy_from_config`
+    /// when `landing.enabled` is on.
+    ///
+    /// Unlike `Race`, this mode NEVER degrades: with no service attached the
+    /// send is refused (`LANDING_NOT_CONFIGURED`). An operator who chose
+    /// private routes must not have their transaction quietly handed to a
+    /// public RPC instead.
+    Landing,
 }
 
 /// Execution policy.
@@ -644,6 +661,10 @@ pub struct Executor {
     /// Dynamic Jito tip sampler (GAP-MAP P1). `None` keeps the legacy
     /// behaviour: tips come only from `TxRequest::jito_tip_lamports`.
     dynamic_tip: Option<Arc<TipFloorSampler>>,
+    /// Landing router (`[landing]`). `None` keeps every built-in broadcast
+    /// mode byte-for-byte unchanged; `BroadcastMode::Landing` with `None`
+    /// refuses the send rather than falling back to plain RPC.
+    landing: Option<Arc<crate::landing::LandingService>>,
 }
 
 impl Executor {
@@ -663,6 +684,7 @@ impl Executor {
             ledger: execution::ledger(),
             tenant_guard: None,
             dynamic_tip: None,
+            landing: None,
         }
     }
 
@@ -738,6 +760,20 @@ impl Executor {
     /// Attach a dynamic Jito tip sampler (GAP-MAP P1). When present, a
     /// Jito broadcast with a zero requested tip is priced from the live tip
     /// floor instead of being rejected. Caller-set tips always win.
+    /// Attach the landing router. Only `BroadcastMode::Landing` consults it;
+    /// every other mode is unaffected, so attaching is safe even when the
+    /// operator later switches modes.
+    #[must_use]
+    pub fn with_landing(mut self, service: Arc<crate::landing::LandingService>) -> Self {
+        self.landing = Some(service);
+        self
+    }
+
+    /// Usable landing routes attached (0 = none). For startup logs/tests.
+    pub fn landing_route_count(&self) -> usize {
+        self.landing.as_ref().map_or(0, |s| s.route_count())
+    }
+
     pub fn with_dynamic_tip(mut self, sampler: Arc<TipFloorSampler>) -> Self {
         self.dynamic_tip = Some(sampler);
         self
@@ -1249,6 +1285,9 @@ impl Executor {
         )
         .await;
         let t = Instant::now();
+        // Which landing route accepted, for the durable ledger reason. Only
+        // the landing arm fills it; every other mode leaves it `None`.
+        let mut landing_route: Option<String> = None;
         let send_outcome = match self.policy.broadcast {
             BroadcastMode::Rpc => self.broadcast_rpc(&built).await,
             BroadcastMode::Jito => self.broadcast_jito(&built, req.jito_tip_lamports).await,
@@ -1257,6 +1296,16 @@ impl Executor {
                     .await
             }
             BroadcastMode::Race => self.broadcast_race(&built, req.jito_tip_lamports).await,
+            BroadcastMode::Landing => match self.broadcast_landing(&built).await {
+                Ok((sig, receipt)) => {
+                    landing_route = Some(match &receipt.provider_receipt {
+                        Some(r) => format!("{} (receipt {r})", receipt.provider),
+                        None => receipt.provider.clone(),
+                    });
+                    Ok(sig)
+                }
+                Err(e) => Err(e),
+            },
         };
         let send_ms = t.elapsed().as_millis() as u64;
         observe_stage("send", t.elapsed());
@@ -1269,12 +1318,15 @@ impl Executor {
         let mut send_was_ambiguous = false;
         let signature = match send_outcome {
             Ok(sig) => {
-                self.mark(
-                    intent_id,
-                    ExecutionState::Pending,
-                    &format!("accepted in {send_ms} ms"),
-                )
-                .await;
+                // Acceptance is not landing: the state stays Pending and the
+                // outcome is still resolved from the chain below.
+                let detail = match &landing_route {
+                    Some(route) => {
+                        format!("accepted in {send_ms} ms via landing route {route}")
+                    }
+                    None => format!("accepted in {send_ms} ms"),
+                };
+                self.mark(intent_id, ExecutionState::Pending, &detail).await;
                 sig
             }
             Err(e) => match e.failure {
@@ -1473,6 +1525,72 @@ impl Executor {
                     None => Err(primary),
                 }
             }
+        }
+    }
+
+    /// Submit the already-signed bytes to the configured landing routes.
+    ///
+    /// The bytes are handed over EXACTLY as built: no re-signing, no
+    /// re-serialization, no tip mutation (the routes are forbidden from that
+    /// by the `LandingProvider` contract). Acceptance ≠ landing — the caller
+    /// still confirms from the chain.
+    async fn broadcast_landing(
+        &self,
+        built: &BuiltTx,
+    ) -> Result<(Signature, crate::landing::SendReceipt), SendError> {
+        let refusal = |message: String, failure: SendFailure, class: FailureClass| SendError {
+            message,
+            failure,
+            class,
+        };
+        let Some(service) = &self.landing else {
+            // Fail closed. Falling back to plain RPC here would send the
+            // transaction somewhere the operator did not choose.
+            return Err(refusal(
+                "LANDING_NOT_CONFIGURED: broadcast mode is landing but no landing service is \
+                 attached; refusing instead of falling back to plain RPC"
+                    .into(),
+                SendFailure::Definite,
+                FailureClass::Rejected,
+            ));
+        };
+        let Some(signature) = built.tx.signatures.first().copied() else {
+            return Err(refusal(
+                "LANDING_UNSIGNED: the built transaction carries no signature".into(),
+                SendFailure::Definite,
+                FailureClass::Rejected,
+            ));
+        };
+        let expected = signature.to_string();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&built.bytes);
+        match service.send(&b64, &expected).await {
+            Ok(receipt) => {
+                if receipt.signature != expected {
+                    // The route claims it accepted a DIFFERENT transaction.
+                    // We cannot conclude that ours was not forwarded, so this
+                    // is AMBIGUOUS: the chain decides, never this receipt.
+                    return Err(refusal(
+                        format!(
+                            "LANDING_SIGNATURE_MISMATCH: route {} echoed {} but we signed {expected}",
+                            receipt.provider, receipt.signature
+                        ),
+                        SendFailure::Ambiguous,
+                        FailureClass::TransportAmbiguous,
+                    ));
+                }
+                info!(
+                    label = %built.label,
+                    provider = %receipt.provider,
+                    receipt = ?receipt.provider_receipt,
+                    routes = service.route_count(),
+                    "landing route accepted (acceptance is not landing)"
+                );
+                Ok((signature, receipt))
+            }
+            // Route failures arrive as text; `classify_send_error` is now the
+            // same classifier the typed RPC path uses, so a gateway 429/5xx
+            // stays ambiguous and the trade is confirmed, not assumed dead.
+            Err(e) => Err(SendError::from_error(&e)),
         }
     }
 
@@ -1852,8 +1970,22 @@ impl Executor {
         )
         .await;
         let t = Instant::now();
+        let mut landing_route: Option<String> = None;
         let send = match self.policy.broadcast {
             BroadcastMode::Rpc => self.broadcast_rpc(built).await,
+            // Landing routes send bytes as-is: they need neither an
+            // instruction list nor a tip, so an externally signed wrap is
+            // supported. Unlike the Jito arms above there is NO rpc fallback.
+            BroadcastMode::Landing => match self.broadcast_landing(built).await {
+                Ok((sig, receipt)) => {
+                    landing_route = Some(match &receipt.provider_receipt {
+                        Some(r) => format!("{} (receipt {r})", receipt.provider),
+                        None => receipt.provider.clone(),
+                    });
+                    Ok(sig)
+                }
+                Err(e) => Err(e),
+            },
             // A transaction signed elsewhere (`BuiltTx::from_signed`) carries
             // no instruction list, so no tip can be found and it cannot be
             // bundled: RPC is the only route that can land it.
@@ -1879,12 +2011,14 @@ impl Executor {
         let mut send_was_ambiguous = false;
         let signature = match send {
             Ok(sig) => {
-                self.mark(
-                    &intent_id,
-                    ExecutionState::Pending,
-                    &format!("accepted in {send_ms} ms"),
-                )
-                .await;
+                let detail = match &landing_route {
+                    Some(route) => {
+                        format!("accepted in {send_ms} ms via landing route {route}")
+                    }
+                    None => format!("accepted in {send_ms} ms"),
+                };
+                self.mark(&intent_id, ExecutionState::Pending, &detail)
+                    .await;
                 sig
             }
             Err(e) => match e.failure {
@@ -2166,7 +2300,13 @@ pub fn exec_policy_from_config(cfg: &bot_core::config::Config) -> ExecPolicy {
     } else {
         ex.mode
     };
-    let broadcast = if ex.use_jito {
+    let broadcast = if cfg.landing.enabled {
+        // The landing router owns route choice, breakers and parallel
+        // first-acceptance, so it supersedes the built-in Jito/RPC modes.
+        // The service must also be ATTACHED (`attach_landing`); without it
+        // every send is refused rather than silently downgraded.
+        BroadcastMode::Landing
+    } else if ex.use_jito {
         if ex.jito_race {
             // Race (GAP-MAP P1): Jito + staked RPC in parallel, first
             // landing wins. Same signed bytes on both routes, so the chain
@@ -2194,6 +2334,42 @@ pub fn exec_policy_from_config(cfg: &bot_core::config::Config) -> ExecPolicy {
         jito_url,
         min_priority_fee_micro_lamports: 0,
         fanout: ex.broadcast_fanout,
+    }
+}
+
+/// Attach the landing router described by `[landing]`, if it is enabled.
+///
+/// * `landing.enabled = false` → the executor is returned unchanged and every
+///   built-in broadcast mode behaves exactly as before.
+/// * enabled and buildable → the service is attached and the route count is
+///   logged once.
+/// * enabled but NOT buildable → the executor is returned with no service.
+///   `exec_policy_from_config` has already selected `BroadcastMode::Landing`,
+///   so every send fails closed with `LANDING_NOT_CONFIGURED`; the failure is
+///   logged at error level. There is deliberately no silent RPC fallback.
+///   (`Config::validate` rejects such a config at startup, so reaching this
+///   branch means the config was mutated after validation.)
+///
+/// This returns `Executor` rather than `BotResult<Executor>` because the
+/// trading modules' constructors are infallible; the refusal is enforced at
+/// the money path instead of being swallowed.
+pub fn attach_landing(executor: Executor, cfg: &bot_core::config::Config) -> Executor {
+    match crate::landing::LandingService::from_config(&cfg.landing) {
+        Ok(Some(service)) => {
+            let routes = service.route_count();
+            let parallel = service.is_parallel();
+            info!(routes, parallel, "landing router attached to the executor");
+            executor.with_landing(Arc::new(service))
+        }
+        Ok(None) => executor,
+        Err(e) => {
+            error!(
+                error = %e,
+                "landing is enabled but no route could be built; every landing send will be \
+                 REFUSED (no silent fallback to plain RPC)"
+            );
+            executor
+        }
     }
 }
 
@@ -2499,11 +2675,18 @@ mod tests {
     #[test]
     fn classify_send_error_matrix() {
         // Definite: the node answered with a rejection.
+        //
+        // Batch 16 CORRECTION: the two rate-limit messages that used to sit
+        // here are now in the AMBIGUOUS list below. They were wrong, not
+        // merely strict — `send_error_maps_rpc_classes_to_lifecycle_classes`
+        // in this same file already asserts that a typed
+        // `RpcErrorClass::RateLimited` is AMBIGUOUS, because a gateway can
+        // answer 429 AFTER forwarding the transaction. Asserting DEFINITE
+        // here licensed the executor to record a possibly-landed trade as
+        // failed. See `a_gateway_rate_limit_is_ambiguous_on_every_path`.
         for msg in [
             "Transaction precompile verification failure BlockhashNotFound",
             "blockhash not found",
-            "TooManyRequests: rate limit exceeded",
-            "HTTP 429 Too Many Requests",
             "invalid transaction: Versioned transaction message is not sanitized",
             "insufficient funds for rent",
             "simulation failed",
@@ -2514,7 +2697,7 @@ mod tests {
                 "must be definite: {msg}"
             );
         }
-        // Ambiguous: no answer — the tx may have reached a leader.
+        // Ambiguous: no proof of rejection — the tx may have reached a leader.
         for msg in [
             "error sending request for url (http://x/): connection closed before message completed",
             "operation timed out",
@@ -2522,6 +2705,12 @@ mod tests {
             "connection reset by peer",
             "broken pipe",
             "dns error: failed to lookup host",
+            // Moved here in batch 16: a 429 can follow a forward.
+            "TooManyRequests: rate limit exceeded",
+            "HTTP 429 Too Many Requests",
+            // Transport wording must not be beaten by the word "invalid".
+            "tls handshake failed: invalid peer certificate",
+            "landing nozomi http 503 Service Unavailable",
         ] {
             assert_eq!(
                 classify_send_error(msg),
@@ -2540,6 +2729,246 @@ mod tests {
             classify_send_error("timeout while rejecting: blockhash expired"),
             SendFailure::Definite
         );
+    }
+
+    // ---- batch 16: landing router wiring ----------------------------------
+
+    /// A route that answers from a script. No sockets, no provider account.
+    struct ScriptedRoute {
+        label: &'static str,
+        /// `Ok(None)` = accept and echo OUR signature; `Ok(Some(s))` = echo a
+        /// different one; `Err(msg)` = fail with that text.
+        answer: Result<Option<String>, String>,
+        receipt: Option<String>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::landing::LandingProvider for ScriptedRoute {
+        fn name(&self) -> &'static str {
+            self.label
+        }
+        async fn send(
+            &self,
+            _signed_tx_base64: &str,
+            signature: &str,
+        ) -> bot_core::error::BotResult<crate::landing::SendReceipt> {
+            match &self.answer {
+                Err(msg) => Err(bot_core::error::BotError::http(msg.clone())),
+                Ok(echo) => Ok(crate::landing::SendReceipt {
+                    provider: self.label.to_string(),
+                    signature: echo.clone().unwrap_or_else(|| signature.to_string()),
+                    provider_receipt: self.receipt.clone(),
+                    accepted_at: Instant::now(),
+                }),
+            }
+        }
+    }
+
+    fn scripted(
+        answer: Result<Option<String>, String>,
+        receipt: Option<String>,
+    ) -> Arc<crate::landing::LandingService> {
+        Arc::new(crate::landing::LandingService::from_routes(
+            vec![Arc::new(ScriptedRoute {
+                label: "nozomi",
+                answer,
+                receipt,
+            })],
+            false,
+            Duration::from_millis(50),
+        ))
+    }
+
+    /// A signed transaction wrapped as prebuilt, entirely offline.
+    ///
+    /// `instructions` is empty on purpose: this is the externally-signed shape
+    /// (`BuiltTx::from_signed`), which the Jito arms downgrade to RPC. Landing
+    /// must NOT downgrade — it sends the bytes unchanged.
+    fn signed_built() -> BuiltTx {
+        let tx = dummy_tx();
+        let bytes = bincode::serialize(&tx).expect("serializes offline");
+        BuiltTx {
+            size: bytes.len(),
+            bytes,
+            tx,
+            account_count: 3,
+            blockhash: Hash::default(),
+            last_valid_block_height: None,
+            label: "snipe".into(),
+            instructions: vec![],
+            intent_id: String::new(),
+            module: "sniper".into(),
+            symbol: "T".into(),
+            tenant: None,
+        }
+    }
+
+    fn landing_executor(service: Option<Arc<crate::landing::LandingService>>) -> Executor {
+        let wallet = Arc::new(Wallet::from_keypair(
+            solana_sdk::signer::keypair::Keypair::new(),
+        ));
+        let policy = ExecPolicy {
+            broadcast: BroadcastMode::Landing,
+            ..ExecPolicy::default()
+        };
+        let ex = Executor::new(mock_rpc("http://127.0.0.1:1"), wallet, policy);
+        match service {
+            Some(s) => ex.with_landing(s),
+            None => ex,
+        }
+    }
+
+    #[tokio::test]
+    async fn landing_without_a_service_is_refused_and_never_uses_rpc() {
+        let ex = landing_executor(None);
+        let built = signed_built();
+        let err = ex.broadcast_landing(&built).await.unwrap_err();
+        assert_eq!(err.failure, SendFailure::Definite, "nothing was sent");
+        assert!(
+            err.message.contains("LANDING_NOT_CONFIGURED"),
+            "machine-readable refusal, got {}",
+            err.message
+        );
+        assert_eq!(ex.landing_route_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn landing_acceptance_returns_our_signature_and_the_provider_receipt() {
+        let ex = landing_executor(Some(scripted(Ok(None), Some("bundle-42".into()))));
+        let built = signed_built();
+        let expected = built.tx.signatures[0];
+        let (sig, receipt) = ex.broadcast_landing(&built).await.expect("accepted");
+        assert_eq!(sig, expected, "the signature is OURS, not the route's");
+        assert_eq!(receipt.provider, "nozomi");
+        assert_eq!(receipt.provider_receipt.as_deref(), Some("bundle-42"));
+        assert_eq!(ex.landing_route_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_route_echoing_a_different_signature_is_ambiguous_not_definite() {
+        // The route says it accepted something else. That does NOT prove our
+        // bytes were not forwarded, so the chain must decide.
+        let ex = landing_executor(Some(scripted(
+            Ok(Some("11111111111111111111111111111111".into())),
+            None,
+        )));
+        let err = ex.broadcast_landing(&signed_built()).await.unwrap_err();
+        assert!(err.message.contains("LANDING_SIGNATURE_MISMATCH"));
+        assert_eq!(err.failure, SendFailure::Ambiguous);
+        assert_eq!(err.class, FailureClass::TransportAmbiguous);
+    }
+
+    #[tokio::test]
+    async fn a_gateway_rate_limit_from_a_route_stays_ambiguous() {
+        // This is the defect the wiring would otherwise have inherited.
+        let ex = landing_executor(Some(scripted(
+            Err("landing nozomi http 429 Too Many Requests".into()),
+            None,
+        )));
+        let err = ex.broadcast_landing(&signed_built()).await.unwrap_err();
+        assert_eq!(
+            err.failure,
+            SendFailure::Ambiguous,
+            "a 429 may follow a forward; the trade must be confirmed, not assumed dead"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_explicit_route_rejection_is_definite() {
+        let ex = landing_executor(Some(scripted(
+            Err("landing nozomi error: invalid transaction: blockhash not found".into()),
+            None,
+        )));
+        let err = ex.broadcast_landing(&signed_built()).await.unwrap_err();
+        assert_eq!(err.failure, SendFailure::Definite);
+    }
+
+    #[test]
+    fn landing_config_selects_the_landing_mode_and_supersedes_jito() {
+        let mut cfg = bot_core::config::Config::default();
+        assert_eq!(
+            exec_policy_from_config(&cfg).broadcast,
+            BroadcastMode::Rpc,
+            "default deployment is unchanged"
+        );
+        cfg.execution.use_jito = true;
+        assert_eq!(
+            exec_policy_from_config(&cfg).broadcast,
+            BroadcastMode::JitoThenRpc
+        );
+        cfg.landing.enabled = true;
+        assert_eq!(
+            exec_policy_from_config(&cfg).broadcast,
+            BroadcastMode::Landing,
+            "an enabled landing router owns route choice"
+        );
+    }
+
+    #[test]
+    fn attach_landing_is_a_noop_when_disabled_and_refuses_when_unbuildable() {
+        let mut cfg = bot_core::config::Config::default();
+        let wallet = Arc::new(Wallet::from_keypair(
+            solana_sdk::signer::keypair::Keypair::new(),
+        ));
+        let ex = Executor::new(
+            mock_rpc("http://127.0.0.1:1"),
+            Arc::clone(&wallet),
+            ExecPolicy::default(),
+        );
+        let ex = attach_landing(ex, &cfg);
+        assert_eq!(ex.landing_route_count(), 0, "disabled ⇒ unchanged");
+
+        // Enabled but every route refused (layout unverified): no service is
+        // attached, and the policy is Landing ⇒ sends fail closed.
+        cfg.landing.enabled = true;
+        cfg.landing.providers = vec![bot_core::config::LandingProviderConfig {
+            name: "nozomi".into(),
+            url: "https://example.invalid/rpc".into(),
+            enabled: true,
+            layout_verified: false,
+            timeout_ms: 500,
+            ..Default::default()
+        }];
+        let ex2 = Executor::new(
+            mock_rpc("http://127.0.0.1:1"),
+            wallet,
+            exec_policy_from_config(&cfg),
+        );
+        let ex2 = attach_landing(ex2, &cfg);
+        assert_eq!(ex2.landing_route_count(), 0);
+        assert_eq!(ex2.policy.broadcast, BroadcastMode::Landing);
+    }
+
+    #[test]
+    fn a_gateway_rate_limit_is_ambiguous_on_every_path() {
+        // The SAME real event — a gateway answering 429 to sendTransaction —
+        // must get the SAME safety verdict whichever path produced the error.
+        // `from_rpc` already treats RateLimited as Ambiguous ("a gateway can
+        // rate-limit after forwarding the transaction"). The text path must
+        // agree, because the landing routes report failures as text.
+        for msg in [
+            "TooManyRequests: rate limit exceeded",
+            "HTTP 429 Too Many Requests",
+            "landing nozomi http 429 Too Many Requests",
+            "landing helius post: rate limit exceeded",
+        ] {
+            let typed = SendError::from_rpc(&RpcFailure {
+                class: RpcErrorClass::RateLimited { retry_after: None },
+                message: msg.into(),
+                attempts: 1,
+                provider: "0:x".into(),
+            });
+            assert_eq!(
+                classify_send_error(msg),
+                typed.failure,
+                "text and typed verdicts disagree for {msg}"
+            );
+            assert_eq!(
+                classify_send_error(msg),
+                SendFailure::Ambiguous,
+                "a 429 may follow a forward, so the tx may still land: {msg}"
+            );
+        }
     }
 
     #[test]

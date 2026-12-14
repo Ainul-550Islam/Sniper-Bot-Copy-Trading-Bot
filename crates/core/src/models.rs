@@ -411,6 +411,19 @@ pub struct Position {
     pub market_id: Option<String>,
     pub outcome: Option<String>,
     pub reason_closed: Option<String>,
+    /// Optimistic-concurrency token of the IN-PROCESS record (A035).
+    ///
+    /// Every state write bumps it, so a task that read a position, spent a
+    /// network round trip fetching a price, and then writes must be able to
+    /// prove nobody else changed the position in between. Without it the
+    /// exit sweeper's mark upserted a whole stale clone over a position that
+    /// a concurrent fill had already resized.
+    ///
+    /// Process-local by design: it guards concurrent writers inside one
+    /// replica, not replicas against each other (the ledger owns that), so
+    /// it is not a persisted column and legacy rows decode as `0`.
+    #[serde(default)]
+    pub version: u64,
 }
 
 impl Position {
@@ -455,6 +468,7 @@ impl Position {
             market_id: None,
             outcome: None,
             reason_closed: None,
+            version: 0,
         }
     }
 
@@ -607,6 +621,7 @@ impl Position {
         self.closed_at = Some(Utc::now());
         self.updated_at = Utc::now();
         self.reason_closed = Some(reason.into());
+        self.version = self.version.saturating_add(1);
     }
 }
 

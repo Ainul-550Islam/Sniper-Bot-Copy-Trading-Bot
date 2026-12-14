@@ -13,6 +13,7 @@ use bot_core::db::Database;
 use bot_core::tenant::OrganizationId;
 
 use super::market_service::MarketService;
+use bot_core::db::market_candles::MarketCandleRepo;
 use bot_core::trading_repository::copy::{TenantCopyEventRepo, TenantCopyRead, TenantCopyWrite};
 use bot_core::trading_repository::executions::{
     TenantClaimRepo, TenantExecutionRead, TenantExecutionWrite, TenantIdempotencyRepo,
@@ -30,6 +31,7 @@ use bot_core::trading_repository::positions::{
 };
 use bot_core::trading_repository::query_scope::TradingQueryScope;
 use bot_core::trading_repository::reporting::TenantReportingRepo;
+use bot_core::trading_repository::wallet_tracker::TenantWalletTracker;
 use bot_core::trading_repository::worker_claim::TenantWorkerClaimRepo;
 use bot_core::trading_repository::write_scope::{TenantWriteScope, WriteOrigin};
 
@@ -62,6 +64,10 @@ pub struct TenantTradingDataPlane {
     poly_recon: TenantPolyReconRepo,
     reporting: TenantReportingRepo,
     worker_claims: TenantWorkerClaimRepo,
+    /// Tenant watch list over 0084 (batch 20, A114).
+    wallet_tracker: TenantWalletTracker,
+    /// PUBLIC persisted candle history over 0083 (batch 20, A113).
+    candles: MarketCandleRepo,
 }
 
 impl TenantTradingDataPlane {
@@ -91,6 +97,8 @@ impl TenantTradingDataPlane {
             poly_recon: TenantPolyReconRepo::new(db.clone()),
             reporting: TenantReportingRepo::new(db.clone()),
             worker_claims: TenantWorkerClaimRepo::new(db.clone()),
+            wallet_tracker: TenantWalletTracker::new(db.clone()),
+            candles: MarketCandleRepo::new(db.clone()),
             db,
         }
     }
@@ -205,5 +213,17 @@ impl TenantTradingDataPlane {
 
     pub fn worker_claims(&self) -> &TenantWorkerClaimRepo {
         &self.worker_claims
+    }
+
+    /// The tenant's tracked-wallet watch list (0084). Every method takes a
+    /// scope built from the authenticated organization.
+    pub fn wallet_tracker(&self) -> &TenantWalletTracker {
+        &self.wallet_tracker
+    }
+
+    /// PUBLIC persisted candle history (0083). Not tenant-keyed: a candle is
+    /// a fact about a public mint, identical for every organization.
+    pub fn candles(&self) -> &MarketCandleRepo {
+        &self.candles
     }
 }

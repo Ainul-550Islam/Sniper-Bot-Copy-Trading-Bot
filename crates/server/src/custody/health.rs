@@ -236,13 +236,10 @@ mod tests {
     use super::*;
     use bot_core::custody::ProviderType;
 
-    use crate::custody::test_support::ENV_LOCK;
-
     fn health_for(
         provider: &str,
         live: Option<&str>,
     ) -> (CustodyBoundaryHealth, CustodyDeployment) {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let prev_provider = std::env::var("CUSTODY_PROVIDER").ok();
         let prev_live = std::env::var("LIVE_CUSTODY").ok();
         std::env::set_var("CUSTODY_PROVIDER", provider);
@@ -269,6 +266,7 @@ mod tests {
 
     #[test]
     fn local_default_is_ready() {
+        let _env = crate::test_env::PROCESS_ENV.blocking_lock();
         let (health, deployment) = health_for("local", None);
         assert_eq!(health.status, CustodyBoundaryStatus::Ready);
         assert!(health.status.allows_signing());
@@ -278,6 +276,7 @@ mod tests {
 
     #[test]
     fn remote_without_opt_in_is_not_opted_in() {
+        let _env = crate::test_env::PROCESS_ENV.blocking_lock();
         std::env::remove_var("VAULT_ADDR");
         std::env::remove_var("VAULT_TOKEN");
         let (health, _) = health_for("vault", None);
@@ -288,7 +287,9 @@ mod tests {
 
     #[test]
     fn remote_vault_with_refs_but_unreachable_backend_is_unreachable() {
-        // NOTE: no ENV_LOCK here — `health_for` takes it itself.
+        let _env = crate::test_env::PROCESS_ENV.blocking_lock();
+        // The whole-body PROCESS_ENV guard above covers this; the helper no
+        // longer takes a lock of its own (batch 15).
         // With the §G real transit adapter, references being present no
         // longer means "integration absent": the adapter actually probes
         // Vault. An unreachable Vault is an honest runtime Unreachable —
@@ -309,7 +310,9 @@ mod tests {
 
     #[test]
     fn remote_kms_without_credentials_is_configured_unsupported() {
-        // NOTE: no ENV_LOCK here — `health_for` takes it itself.
+        let _env = crate::test_env::PROCESS_ENV.blocking_lock();
+        // The whole-body PROCESS_ENV guard above covers this; the helper no
+        // longer takes a lock of its own (batch 15).
         // Missing AWS credentials are a permanent deployment gap for the
         // kms adapter — NotConfigured maps to ConfiguredUnsupported.
         std::env::set_var("KMS_KEY_ID", "1234abcd-12ab-34cd-56ef-1234567890ab");
@@ -329,6 +332,7 @@ mod tests {
 
     #[test]
     fn remote_without_refs_is_missing_references() {
+        let _env = crate::test_env::PROCESS_ENV.blocking_lock();
         std::env::remove_var("KMS_KEY_ID");
         let (health, _) = health_for("kms", Some("1"));
         assert_eq!(health.status, CustodyBoundaryStatus::MissingReferences);
@@ -341,6 +345,7 @@ mod tests {
 
     #[test]
     fn health_json_never_carries_secrets() {
+        let _env = crate::test_env::PROCESS_ENV.blocking_lock();
         std::env::remove_var("VAULT_ADDR");
         std::env::remove_var("VAULT_TOKEN");
         let (health, _) = health_for("vault", None);

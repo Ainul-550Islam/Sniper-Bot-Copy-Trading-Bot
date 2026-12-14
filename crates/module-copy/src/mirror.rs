@@ -40,11 +40,12 @@ use bot_core::models::{
 
 use solana_kit::consts::WSOL_MINT;
 use solana_kit::execute::{ExecStatus, ExecutionResult};
-use solana_kit::jupiter::{Jupiter, QuoteRequest};
-use solana_kit::pump::{self, BuildOptions, PumpContext};
+use solana_kit::jupiter::QuoteRequest;
+use solana_kit::pump::{self, BuildOptions, CurveRefusal, PumpContext};
 use solana_kit::tx::TxRequest;
 
 use crate::event::{CopyOutcome, CopyStage, EventSource, LeaderTradeEvent};
+use crate::exit::PUMP_CURVE_DECIMALS;
 use crate::intent::{self, EntryRoute};
 use crate::sizing;
 use crate::CopyBot;
@@ -201,7 +202,15 @@ impl CopyBot {
             }
         }
 
-        let ctx = PumpContext::load(&self.rpc, &mint, &self.wallet.pubkey, None).await?;
+        // OBSERVED, not strict: a graduated curve is a real market state that
+        // routes to the aggregator below. `PumpContext::load` refuses it, which
+        // made the Jupiter buy branch unreachable. Empty reserves stay refused.
+        let ctx = PumpContext::load_observed(&self.rpc, &mint, &self.wallet.pubkey, None).await?;
+        if matches!(ctx.curve.refusal(), Some(CurveRefusal::EmptyReserves)) {
+            return Err(BotError::solana(format!(
+                "bonding curve for {mint} has empty virtual reserves; cannot mirror a buy"
+            )));
+        }
         if !ctx.curve.complete {
             self.buy_on_curve(
                 event,
@@ -276,6 +285,31 @@ impl CopyBot {
             &cfg.platform_fee,
             &intent_id,
         )?;
+        if fee_ix.is_some() {
+            // Freeze the rate BEFORE the broadcast: revenue is later
+            // recomputed from this snapshot, never from the live config.
+            crate::platform_fee::freeze_direct_fee_policy(
+                &self.state,
+                &cfg.platform_fee,
+                &intent_id,
+                cfg.execution.mode,
+            )
+            .await;
+            // Batch 32: record the acting tenant's immutable fee PROJECTION
+            // (0076) tied to the intent-time policy. No-op in operator mode
+            // (no tenant context / no bound sink); never fails the mirror.
+            crate::platform_fee::project_tenant_direct_fee(
+                &self.state,
+                self.tenant.as_ref(),
+                self.fee_projection.as_ref(),
+                &cfg.platform_fee,
+                &intent_id,
+                sol_in,
+                &self.wallet.pubkey,
+                cfg.execution.mode,
+            )
+            .await;
+        }
         let mut req = TxRequest::new(intent::entry_label(&event.mint, EntryRoute::Curve))
             .with_instruction(buy_ix)
             .priority_fee(cfg.execution.priority_fee_micro_lamports)
@@ -347,7 +381,8 @@ impl CopyBot {
             &result,
             amount,
             sol_in,
-            6,
+            // pump.fun mints are 6-decimal by protocol (not a guess).
+            PUMP_CURVE_DECIMALS,
             exec_ms,
             decision,
             ambiguous,
@@ -375,7 +410,9 @@ impl CopyBot {
         if lamports == 0 {
             return Err(BotError::invalid("sized SOL rounds to zero lamports"));
         }
-        let jupiter = Jupiter::new();
+        // Use the bot's Jupiter client (batch 34): production defaults to the
+        // public API, tests inject a scripted quote server via `set_jupiter`.
+        let jupiter = &self.jupiter;
         let mode = self.state.execution_mode().await;
         let started = Utc::now();
         let label = intent::entry_label(&event.mint, EntryRoute::Jupiter);
@@ -390,6 +427,24 @@ impl CopyBot {
             "copy",
         )
         .await?;
+        if quote_request.platform_fee_bps.is_some() {
+            // Batch 34: the Jupiter entry assesses its fee inside the quote
+            // request (Jupiter deducts it in-swap into the WSOL fee account).
+            // Record the acting tenant's immutable fee PROJECTION tied to the
+            // intent-time policy, exactly as the direct-curve entry (batch 32).
+            // No-op in operator mode; never fails the mirror.
+            crate::platform_fee::project_tenant_jupiter_fee(
+                &self.state,
+                self.tenant.as_ref(),
+                self.fee_projection.as_ref(),
+                &cfg.platform_fee,
+                &intent_id,
+                lamports,
+                &self.wallet.pubkey,
+                cfg.execution.mode,
+            )
+            .await;
+        }
         let quote = jupiter.quote(&quote_request).await?;
         let mut out_amount = quote.out_amount_u64()?;
         if out_amount == 0 {
@@ -480,6 +535,14 @@ impl CopyBot {
         };
         permit.finish(ambiguous).await;
 
+        // A graduated token is an arbitrary SPL mint: book the quantity in
+        // ITS decimals, not a hardcoded 6. Guessing 6 for a 9-decimal mint
+        // books a quantity 1000x too large and an entry price 1000x too small.
+        let base_decimals = self.rpc.token_decimals(&mint).await.map_err(|e| {
+            BotError::invalid(format!(
+                "mint {mint} decimals unreadable; cannot book the copy buy: {e}"
+            ))
+        })?;
         self.record_buy(
             event,
             rule,
@@ -487,7 +550,7 @@ impl CopyBot {
             &result,
             out_amount,
             lamports,
-            6,
+            base_decimals,
             exec_ms,
             decision,
             ambiguous,

@@ -295,9 +295,7 @@ mod tests {
 
     #[test]
     fn from_env_reports_missing_references_without_panic() {
-        let _lock = crate::custody::test_support::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _env = crate::test_env::PROCESS_ENV.blocking_lock();
         env_isolated(
             &[
                 ("VAULT_ADDR", None),
@@ -328,9 +326,7 @@ mod tests {
 
     #[test]
     fn from_env_reads_all_references_and_defaults_mount() {
-        let _lock = crate::custody::test_support::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _env = crate::test_env::PROCESS_ENV.blocking_lock();
         env_isolated(
             &[
                 ("VAULT_ADDR", Some("https://vault.internal:8200/")),

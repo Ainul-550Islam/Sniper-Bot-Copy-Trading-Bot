@@ -35,6 +35,8 @@
 
 pub mod billing_state;
 pub mod checkout;
+pub mod crypto;
+pub mod crypto_credit;
 pub mod dunning;
 pub mod entitlement;
 pub mod entitlements;
@@ -50,6 +52,7 @@ pub mod provider;
 pub mod provider_config;
 pub mod provider_events;
 pub mod reconciliation;
+pub mod revenue;
 pub mod subscription;
 pub mod usage;
 pub mod usage_policy;
