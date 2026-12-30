@@ -33,6 +33,7 @@ not, then prices the missing work themselves. Nothing here is financial advice.
 from __future__ import annotations
 
 import argparse
+import datetime
 import json
 import re
 import subprocess
@@ -55,6 +56,85 @@ RE_LIMITATION_ROW = re.compile(r"^\|\s*(\d+)\s*\|", re.MULTILINE)
 RE_PLACEHOLDER = re.compile(r"\[(?:PLACEHOLDER|AMOUNT \+ CURRENCY|GOVERNING LAW / FORUM)[^\]]*\]", re.I)
 
 SCAN_BLOB_LIMIT = 2_000_000
+
+# --- Independent-audit record validation (gate B3 hardening) ---------------
+# A mere file in docs/audits/ is NOT an audit: a template, a placeholder or a
+# marketing note used to flip the gate to VERIFIED. Every submitted record
+# must be a machine-checkable JSON audit summary; anything that fails is
+# reported and the gate stays MISSING. Never fabricate.
+RE_AUDIT_PLACEHOLDER = re.compile(
+    r"TEMPLATE|EXAMPLE|TODO|FIXME|REPLACE_ME|PLACEHOLDER|<[^>]{2,40}>", re.I
+)
+AUDIT_VERDICTS = {"pass", "pass_with_comments", "fail"}
+AUDIT_SEVERITIES = {"critical", "high", "medium", "low", "informational"}
+AUDIT_FINDING_STATUS = {"open", "resolved", "accepted_risk"}
+AUDIT_REQUIRED_KEYS = [
+    "audit_id", "auditor_firm", "auditor_contact", "engagement_start_utc",
+    "engagement_end_utc", "scope", "methodology", "findings", "verdict",
+    "report_sha256", "attestation_ref",
+]
+
+
+def _audit_rfc3339(text):
+    try:
+        return datetime.datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except Exception:
+        return None
+
+
+def validate_audit_record(path, raw):
+    """Return None when the record is a valid audit summary, else a reason."""
+    if len(raw) > SCAN_BLOB_LIMIT:
+        return f"{path}: file exceeds {SCAN_BLOB_LIMIT} byte scan limit"
+    if RE_AUDIT_PLACEHOLDER.search(raw):
+        return f"{path}: placeholder/template marker present — not an audit"
+    try:
+        record = json.loads(raw)
+    except Exception as error:
+        return f"{path}: not valid JSON ({error})"
+    if not isinstance(record, dict):
+        return f"{path}: record root must be a JSON object"
+    missing = [key for key in AUDIT_REQUIRED_KEYS if key not in record]
+    if missing:
+        return f"{path}: missing required keys {missing}"
+    for key in ("audit_id", "auditor_firm", "auditor_contact", "methodology", "attestation_ref"):
+        if not isinstance(record[key], str) or not record[key].strip():
+            return f"{path}: {key} must be a non-empty string"
+    start = _audit_rfc3339(record["engagement_start_utc"])
+    end = _audit_rfc3339(record["engagement_end_utc"])
+    if start is None or end is None:
+        return f"{path}: engagement_*_utc must be RFC3339 timestamps"
+    if end < start:
+        return f"{path}: engagement ends before it starts"
+    if end > datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=1):
+        return f"{path}: engagement ends in the future — cannot be completed"
+    if not isinstance(record["scope"], list) or len(record["scope"]) < 2 or not all(
+        isinstance(item, str) and item.strip() for item in record["scope"]
+    ):
+        return f"{path}: scope must list at least 2 audited components"
+    findings = record["findings"]
+    if not isinstance(findings, list):
+        return f"{path}: findings must be a list"
+    for finding in findings:
+        if not isinstance(finding, dict):
+            return f"{path}: each finding must be an object"
+        if not isinstance(finding.get("id"), str) or not finding["id"].strip():
+            return f"{path}: finding id required"
+        if finding.get("severity") not in AUDIT_SEVERITIES:
+            return f"{path}: finding {finding.get('id')} severity must be one of {sorted(AUDIT_SEVERITIES)}"
+        if finding.get("status") not in AUDIT_FINDING_STATUS:
+            return f"{path}: finding {finding.get('id')} status must be one of {sorted(AUDIT_FINDING_STATUS)}"
+    if record["verdict"] not in AUDIT_VERDICTS:
+        return f"{path}: verdict must be one of {sorted(AUDIT_VERDICTS)}"
+    sha = record["report_sha256"]
+    if not isinstance(sha, str) or len(sha) != 64 or any(c not in "0123456789abcdef" for c in sha.lower()):
+        return f"{path}: report_sha256 must be a 64-char lowercase hex digest of the signed report"
+    if sha != sha.lower():
+        return f"{path}: report_sha256 must be lowercase hex"
+    open_high = [f["id"] for f in findings if f["severity"] in ("critical", "high") and f["status"] == "open"]
+    if record["verdict"] in ("pass", "pass_with_comments") and open_high:
+        return f"{path}: verdict {record['verdict']} with open critical/high findings {open_high} is inconsistent"
+    return None
 
 
 @dataclass
@@ -201,6 +281,15 @@ def count_code(cwd: Path) -> dict[str, Any]:
 
 
 def evidence_status(cwd: Path) -> dict[str, Any]:
+    # Integrity rules (hardened 2026-12-22): a PASSED live record is only
+    # counted when it carries its own proof — a non-empty `attestation_ref`
+    # (tx signature / provider id) OR, for explicitly self-attesting read-only
+    # probes (`self_attesting: true`), a non-empty `endpoint_ref`. The
+    # self-attesting escape NEVER applies to FUNDED_PROOF_IDS, whose proof
+    # must be a real transaction signature. Everything else — unparsable
+    # JSON, no status, future timestamps, id/filename mismatch, PASSED
+    # without any reference — lands in the `INCONSISTENT` bucket and is
+    # printed in the B1 measured line. Never fabricated.
     out: dict[str, Any] = {
         "live": Counter(),
         "external": Counter(),
@@ -208,7 +297,9 @@ def evidence_status(cwd: Path) -> dict[str, Any]:
         "external_files": [],
         "funded_proof_passed": [],
         "static_live_passed": [],
+        "live_inconsistent": [],
     }
+    now = datetime.datetime.now(datetime.timezone.utc)
     for folder, key in [("evidence/live", "live"), ("evidence/external", "external")]:
         d = cwd / folder
         if not d.is_dir():
@@ -226,9 +317,41 @@ def evidence_status(cwd: Path) -> dict[str, Any]:
             out[key][status] += 1
             entry = {"file": f"{folder}/{p.name}", "status": status}
             out[f"{key}_files"].append(entry)
-            if key == "live" and status == "PASSED":
+            if key != "live":
+                continue
+            problems: list[str] = []
+            if status == "UNPARSEABLE":
+                problems.append("unparsable JSON")
+            if status != "UNPARSEABLE" and str(parsed.get("validation_id", "")) != p.stem:
+                problems.append("validation_id does not match filename")
+            timestamp = str(parsed.get("timestamp", ""))
+            try:
+                parsed_ts = datetime.datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+                if parsed_ts > now + datetime.timedelta(seconds=86400):
+                    problems.append("timestamp is in the future")
+            except ValueError:
+                problems.append("timestamp is not RFC3339")
+            attestation = str(parsed.get("attestation_ref") or "").strip()
+            endpoint_ref = str(parsed.get("endpoint_ref") or "").strip()
+            self_attesting = parsed.get("self_attesting") is True
+            if status == "PASSED":
+                if attestation:
+                    pass  # strongest proof; valid for every id
+                elif self_attesting and endpoint_ref and str(parsed.get("validation_id", "")) not in FUNDED_PROOF_IDS:
+                    pass  # read-only probe self-attests via its endpoint reference
+                else:
+                    problems.append(
+                        "PASSED without attestation_ref (self_attesting requires endpoint_ref and a non-funded id)"
+                    )
+            if problems:
+                status = "INCONSISTENT"
+                out["live"][status] += 1
+                entry["status"] = status
+                entry["problems"] = problems
+                out["live_inconsistent"].append({"file": entry["file"], "problems": problems})
+            if status == "PASSED":
                 vid = str(parsed.get("validation_id", p.stem))
-                if vid in FUNDED_PROOF_IDS and str(parsed.get("attestation_ref") or "").strip():
+                if vid in FUNDED_PROOF_IDS and attestation:
                     out["funded_proof_passed"].append({"file": entry["file"], "validation_id": vid})
                 else:
                     out["static_live_passed"].append({"file": entry["file"], "validation_id": vid})
@@ -337,7 +460,9 @@ def build_gates(cwd: Path, args: argparse.Namespace) -> tuple[list[Gate], dict[s
         measured=(f"funded proof PASSED with attestation={len(funded_passed)}, "
                   f"static PASSED={len(static_passed)} "
                   f"({', '.join(s['validation_id'] for s in static_passed) or 'none'}), "
-                  f"NOT_RUN={live_not_run}, total files={sum(ev['live'].values())}"),
+                  f"NOT_RUN={live_not_run}, INCONSISTENT={len(ev['live_inconsistent'])}"
+                  + (": " + "; ".join(f"{r['file']}[{p}]" for r in ev['live_inconsistent'][:4] for p in r['problems']) if ev['live_inconsistent'] else "")
+                  + f", total files={sum(ev['live'].values())}"),
         evidence=[f["file"] for f in ev["live_files"]],
     ))
     gates.append(Gate(
@@ -347,39 +472,110 @@ def build_gates(cwd: Path, args: argparse.Namespace) -> tuple[list[Gate], dict[s
         evidence=[f["file"] for f in ev["external_files"]],
     ))
 
-    # 5. Independent security audit.
+    # 5. Independent security audit — content-validated, not file presence.
     audit_dir = cwd / "docs/audits"
     audit_files = sorted(str(p.relative_to(cwd)) for p in audit_dir.rglob("*") if p.is_file()) if audit_dir.is_dir() else []
     m["audit_files"] = audit_files
+    valid_records, invalid_reasons = [], []
+    for rel in audit_files:
+        raw = read_text(cwd / rel) or ""
+        reason = validate_audit_record(rel, raw)
+        if reason is None:
+            try:
+                verdict = json.loads(raw).get("verdict", "?")
+            except Exception:
+                verdict = "?"
+            valid_records.append({"file": rel, "verdict": verdict})
+        else:
+            invalid_reasons.append(reason)
+    m["audit_records_valid"] = valid_records
+    m["audit_records_invalid"] = invalid_reasons
+    if valid_records:
+        audit_status = "VERIFIED"
+        verdicts = ",".join(f"{r['file'].split('/')[-1]}={r['verdict']}" for r in valid_records)
+        measured = (
+            f"{len(valid_records)} valid audit record(s) in docs/audits/; verdicts: {verdicts}"
+            + (f"; {len(invalid_reasons)} invalid file(s) rejected" if invalid_reasons else "")
+        )
+    elif audit_files:
+        audit_status = "MISSING"
+        measured = f"{len(audit_files)} file(s) in docs/audits/ but none is a valid audit record: " + "; ".join(invalid_reasons[:3])
+    else:
+        audit_status = "MISSING"
+        measured = "0 files in docs/audits/ — no independent audit or pentest submitted"
     gates.append(Gate(
         name="B3_independent_security_audit",
-        status="VERIFIED" if audit_files else "MISSING",
-        measured=f"{len(audit_files)} files in docs/audits/",
-        evidence=["SECURITY.md", "docs/audits/"],
+        status=audit_status,
+        measured=measured,
+        evidence=["SECURITY.md", "docs/audits/", "docs/AUDIT-READINESS-RFP.md"],
     ))
 
-    # 6. Legal readiness.
-    licensor = read_text(cwd / "legal/LICENSOR.txt") or ""
-    licensor_name = ""
-    for line in licensor.splitlines():
-        if line.strip().startswith("LICENSOR_NAME="):
-            licensor_name = line.split("=", 1)[1].strip()
+    # 6. Legal readiness — machine-checked, not name-presence-only.
+    # Delegated to scripts/verify-legal-transfer.py so the gate cannot be
+    # flipped by typing any name into LICENSOR.txt: ready additionally
+    # requires zero unresolved template markers in the transfer-defining
+    # documents AND a schema-valid execution attestation whose licensor_name
+    # matches LICENSOR_NAME exactly. Falls back to the coarse check only if
+    # the verifier module cannot be loaded (and says so in `measured`).
     license_text = read_text(cwd / "LICENSE") or ""
-    sale_text = read_text(cwd / "legal/SOURCE-CODE-BILL-OF-SALE.md") or ""
-    placeholders = [p for p in (license_text, sale_text) if RE_PLACEHOLDER.search(p)]
-    m["legal"] = {
-        "licensor_name_set": bool(licensor_name),
-        "license_placeholders": bool(RE_PLACEHOLDER.search(license_text)),
-        "bill_of_sale_placeholders": bool(RE_PLACEHOLDER.search(sale_text)),
-        "proprietary": "PROPRIETARY" in license_text.upper(),
-    }
-    legal_ok = m["legal"]["licensor_name_set"] and not placeholders and m["legal"]["proprietary"]
+    proprietary = "PROPRIETARY" in license_text.upper()
+    legal = None
+    legal_fallback_note = ""
+    try:
+        import importlib.util
+        verifier_path = Path(__file__).resolve().parent / "verify-legal-transfer.py"
+        spec = importlib.util.spec_from_file_location("verify_legal_transfer", verifier_path)
+        legal_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(legal_mod)
+        legal = legal_mod.evaluate(cwd)
+    except Exception as error:  # noqa: BLE001 — report, never crash the scorecard
+        legal_fallback_note = f"; legal verifier unavailable ({type(error).__name__}: {error})"
+    if legal is not None:
+        m["legal"] = {
+            "licensor_name_set": legal["licensor_name_set"],
+            "licensor_name_declared": legal["licensor_name_declared"],
+            "docs": [
+                {"file": doc["file"], "missing": doc.get("missing", False),
+                 "unresolved_markers": len(doc["hits"]),
+                 "lines": [hit["line"] for hit in doc["hits"]]}
+                for doc in legal["docs"]
+            ],
+            "attestation_status": legal["attestation_status"],
+            "proprietary": proprietary,
+            "pending_count": len(legal["pending"]),
+        }
+        legal_ok = legal["ready"] and proprietary
+        measured = (f"LICENSOR_NAME={'set' if legal['licensor_name_set'] else 'EMPTY'}, "
+                    f"unresolved_markers={sum(len(doc['hits']) for doc in legal['docs'])}, "
+                    f"attestation={legal['attestation_status']}, "
+                    f"pending={len(legal['pending'])}, proprietary={proprietary}")
+        if not legal_ok and not legal["pending"]:
+            measured += legal_fallback_note
+    else:
+        licensor = read_text(cwd / "legal/LICENSOR.txt") or ""
+        licensor_name = ""
+        for line in licensor.splitlines():
+            if line.strip().startswith("LICENSOR_NAME="):
+                licensor_name = line.split("=", 1)[1].strip()
+        sale_text = read_text(cwd / "legal/SOURCE-CODE-BILL-OF-SALE.md") or ""
+        placeholders = [p for p in (license_text, sale_text) if RE_PLACEHOLDER.search(p)]
+        m["legal"] = {
+            "licensor_name_set": bool(licensor_name),
+            "license_placeholders": bool(RE_PLACEHOLDER.search(license_text)),
+            "bill_of_sale_placeholders": bool(RE_PLACEHOLDER.search(sale_text)),
+            "proprietary": proprietary,
+        }
+        legal_ok = m["legal"]["licensor_name_set"] and not placeholders and proprietary
+        measured = (f"LICENSOR_NAME={'set' if licensor_name else 'EMPTY'}, "
+                    f"placeholder_files={len(placeholders)}, proprietary={proprietary}"
+                    + legal_fallback_note)
     gates.append(Gate(
         name="C1_legal_transfer_ready",
         status="VERIFIED" if legal_ok else "FAILED",
-        measured=(f"LICENSOR_NAME={'set' if licensor_name else 'EMPTY'}, "
-                  f"placeholder_files={len(placeholders)}, proprietary={m['legal']['proprietary']}"),
-        evidence=["LICENSE", "legal/LICENSOR.txt", "legal/SOURCE-CODE-BILL-OF-SALE.md"],
+        measured=measured,
+        evidence=["LICENSE", "legal/LICENSOR.txt", "legal/SOURCE-CODE-BILL-OF-SALE.md",
+                  "scripts/verify-legal-transfer.py", "legal/OWNER-FILL-CHECKLIST.md",
+                  "evidence/legal/ip-transfer-execution.json"],
     ))
 
     # 7. Known limitations + release blockers.

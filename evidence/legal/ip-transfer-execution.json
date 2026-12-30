@@ -1,0 +1,15 @@
+{
+  "validation_id": "legal_ip_transfer_execution",
+  "status": "NOT_RUN",
+  "transfer_executed": false,
+  "model": "unselected",
+  "bill_of_sale_no": "",
+  "effective_date_utc": null,
+  "signed_by_licensor": false,
+  "signed_by_buyer": false,
+  "counsel_reviewed": false,
+  "licensor_name": "",
+  "transfer_ref": "",
+  "operator": "",
+  "rule": "status PASSED / transfer_executed=true requires a REAL executed sale: counsel reviewed and adapted the Bill of Sale / IP assignment, both parties signed, payment settled per the executed document. Fill bill_of_sale_no (the real document number), model (license|assignment after counsel strikes the other), effective_date_utc (RFC3339), licensor_name EXACTLY as in legal/LICENSOR.txt, transfer_ref (escrow receipt / payment reference), and flip the booleans only to the truth. Never fabricate. Until then gate C1_legal_transfer_ready stays FAILED and no 'IP transferred' claim may be made."
+}

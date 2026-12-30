@@ -407,7 +407,8 @@ impl PositionRepo {
         // conflict leg is tenant-guarded (same shape as the tenant
         // data plane's TenantPositionWrite::upsert).
         let org = crate::db::deployment_org::deployment_org_uuid(&self.db).await?;
-        self.db
+        let result = self
+            .db
             .timed(
                 "position_upsert",
                 sqlx::query(
@@ -432,11 +433,19 @@ impl PositionRepo {
                          trailing_stop = EXCLUDED.trailing_stop,
                          trailing_high_water = EXCLUDED.trailing_high_water,
                          max_hold_secs = EXCLUDED.max_hold_secs,
-                         exit_signature = COALESCE(EXCLUDED.exit_signature, positions.exit_signature),
+                         exit_signature = EXCLUDED.exit_signature,
                          reason_closed = EXCLUDED.reason_closed,
                          updated_at = EXCLUDED.updated_at,
-                         closed_at = COALESCE(EXCLUDED.closed_at, positions.closed_at)
-                       WHERE positions.organization_id = $1"#,
+                         closed_at = EXCLUDED.closed_at
+                       AND positions.organization_id = $1
+                       AND positions.source = EXCLUDED.source
+                       AND positions.venue = EXCLUDED.venue
+                       AND positions.mode = EXCLUDED.mode
+                       AND positions.symbol = EXCLUDED.symbol
+                       AND positions.entry_signature IS NOT DISTINCT FROM EXCLUDED.entry_signature
+                       AND positions.copied_wallet IS NOT DISTINCT FROM EXCLUDED.copied_wallet
+                       AND positions.market_id IS NOT DISTINCT FROM EXCLUDED.market_id
+                       AND positions.outcome IS NOT DISTINCT FROM EXCLUDED.outcome"#,
                 )
                 .bind(org)
                 .bind(&p.id)
@@ -472,6 +481,13 @@ impl PositionRepo {
                 .execute(self.db.pool()),
             )
             .await?;
+        if crate::db::identity_collision_guard::classify_fenced_upsert(result.rows_affected())
+            != crate::db::identity_collision_guard::UpsertOutcome::Accepted
+        {
+            return Err(TimedDbError::Conflict(
+                crate::db::identity_collision_guard::POSITION_IDENTITY_CONFLICT_LABEL,
+            ));
+        }
         Ok(())
     }
 
@@ -1096,6 +1112,87 @@ impl IntentRepo {
             )
             .await?;
         Ok(())
+    }
+
+    /// Fail-checked pre-broadcast journal write (KNOWN-LIMITATIONS #34).
+    ///
+    /// Unlike the legacy [`Self::record`] `ON CONFLICT DO NOTHING`, this reads
+    /// any existing row `FOR UPDATE` and compares its FULL economic payload
+    /// with the incoming attempt:
+    ///
+    /// * no row → insert and return `IntentAdmission::Insert`;
+    /// * identical payload → preserve the original row, return
+    ///   `IntentAdmission::AcceptIdempotentReplay`;
+    /// * same ID with different module/symbol/wallet/side/qty → refuse with
+    ///   `TimedDbError::Conflict("intent payload")` BEFORE the caller can poll
+    ///   the money-moving future. Only field names are logged, never values.
+    ///
+    /// The row lock serializes a concurrent insert of the same intent ID, so
+    /// two replicas cannot both pass the read and then race on the insert.
+    pub async fn record_checked(
+        &self,
+        rec: &IntentRecord,
+    ) -> RepoResult<super::intent_replay::IntentAdmission> {
+        use super::intent_replay::{
+            admit_intent, IntentAdmission, IntentPayload, SQL_INSERT_INTENT,
+            SQL_SELECT_INTENT_FOR_UPDATE,
+        };
+
+        let org = crate::db::deployment_org::deployment_org_uuid(&self.db).await?;
+        let mut transaction = self.db.pool().begin().await.map_err(TimedDbError::Error)?;
+        let existing = self
+            .db
+            .timed(
+                "intent_replay_select",
+                sqlx::query(SQL_SELECT_INTENT_FOR_UPDATE)
+                    .bind(org)
+                    .bind(&rec.intent_id)
+                    .fetch_optional(&mut *transaction),
+            )
+            .await?;
+        let existing_payload = match existing {
+            Some(row) => Some(IntentPayload::new(
+                row.try_get::<String, _>("module")
+                    .map_err(TimedDbError::Error)?,
+                row.try_get::<String, _>("symbol")
+                    .map_err(TimedDbError::Error)?,
+                row.try_get::<String, _>("wallet")
+                    .map_err(TimedDbError::Error)?,
+                row.try_get::<String, _>("side")
+                    .map_err(TimedDbError::Error)?,
+                row.try_get::<String, _>("qty")
+                    .map_err(TimedDbError::Error)?,
+            )),
+            None => None,
+        };
+        let incoming =
+            IntentPayload::new(&rec.module, &rec.symbol, &rec.wallet, &rec.side, &rec.qty);
+        let admission = admit_intent(existing_payload.as_ref(), &incoming).map_err(|conflict| {
+            tracing::error!(
+                intent_id = %rec.intent_id,
+                differing_fields = ?conflict.differing_fields,
+                "intent ID reused with a different economic payload; refusing before broadcast"
+            );
+            TimedDbError::Conflict("intent payload")
+        })?;
+        if admission == IntentAdmission::Insert {
+            self.db
+                .timed(
+                    "intent_record_checked",
+                    sqlx::query(SQL_INSERT_INTENT)
+                        .bind(org)
+                        .bind(&rec.intent_id)
+                        .bind(&rec.module)
+                        .bind(&rec.symbol)
+                        .bind(&rec.wallet)
+                        .bind(&rec.side)
+                        .bind(&rec.qty)
+                        .execute(&mut *transaction),
+                )
+                .await?;
+        }
+        transaction.commit().await.map_err(TimedDbError::Error)?;
+        Ok(admission)
     }
 
     /// The broadcast produced `signature`: the intent is no longer ambiguous.
@@ -2382,6 +2479,8 @@ impl BroadcastReservationRepo {
         rec: &IntentRecord,
         lease_secs: i64,
     ) -> RepoResult<BroadcastReservation> {
+        crate::recovery::reservation_fence_guard::validate_reservation_inputs(trade_key, owner, 1)
+            .map_err(|_| TimedDbError::Conflict("broadcast_reservation_inputs"))?;
         let org = crate::db::deployment_org::deployment_org_uuid(&self.db).await?;
         let lease = lease_secs.clamp(1, 86_400);
         let row: Option<(String, i64, bool)> = self
@@ -2437,6 +2536,10 @@ impl BroadcastReservationRepo {
             .await?;
 
         if let Some((owner, epoch, fresh)) = row {
+            crate::recovery::reservation_fence_guard::classify_claim_verdict(
+                trade_key, &owner, epoch, fresh,
+            )
+            .map_err(|_| TimedDbError::Conflict("broadcast_reservation_fence"))?;
             return Ok(BroadcastReservation {
                 trade_key: trade_key.to_string(),
                 owner,

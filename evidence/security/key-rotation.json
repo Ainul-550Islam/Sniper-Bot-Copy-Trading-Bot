@@ -1,0 +1,14 @@
+{
+  "validation_id": "leaked_staking_keypair_rotation",
+  "status": "NOT_RUN",
+  "compromised_pubkey_base58": "8tpPo8PMU4e8VdsScd3Wnb9w3CEVV8uRvYiSitoWNZbp",
+  "compromised_keypair_sha256": "30c27eb74bddb0729db1faeb32dd4c72425d641abe1a79932806795b18ba85da",
+  "rotated_at_utc": null,
+  "funds_transferred": false,
+  "authorities_revoked": false,
+  "history_purge": "not_started",
+  "new_pubkey_base58": "",
+  "attestation_ref": "",
+  "operator": "",
+  "rule": "status PASSED requires a real OFFLINE operator attestation: fresh keypair generated on an air-gapped machine, all funds/token authorities moved, every approval on the leaked key revoked, public remote history purged (git filter-repo + force-push) AND GitHub support confirming cached-view removal. Fill rotated_at_utc (RFC3339 UTC), set the booleans, history_purge=force_pushed_and_support_confirmed, and a real attestation_ref (support ticket id or transaction signature). Never fabricate. The denylist fingerprints in ops/key_hygiene_guard.rs stay in force forever regardless of rotation."
+}
